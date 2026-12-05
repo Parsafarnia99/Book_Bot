@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 
 import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
 import requests
 from google import genai
 from google.genai import types
@@ -424,6 +425,98 @@ def smart_next_book_pick(to_read_books: list, read_books: list, criteria: str) -
     return call_gemini_with_fallback(prompt)
 
 
+# ---------------- EXCEL EXPORT BUILDER ----------------
+def build_library_excel_bytes() -> io.BytesIO:
+    """Exports Read, Reading, To Read, All Books, and Full Quotes/Notes to an .xlsx workbook."""
+    db = load_db()
+    books = db.get("books", [])
+
+    wb = openpyxl.Workbook()
+    default_ws = wb.active
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    status_display = {"read": "Read", "reading": "Reading", "toread": "To Read"}
+
+    def write_books_sheet(sheet_title: str, subset: list[dict]):
+        ws = wb.create_sheet(title=sheet_title)
+        headers = ["ID", "Title", "Author", "Status", "Rating", "Pages", "Current Page", "Language", "Quotes Count"]
+        ws.append(headers)
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+
+        for b in subset:
+            ws.append([
+                b.get("id"),
+                b.get("title", ""),
+                b.get("authors", ""),
+                status_display.get(b.get("status", ""), b.get("status", "")),
+                b.get("rating") if b.get("rating") is not None else "",
+                b.get("page_count") or "",
+                b.get("current_page") or 0,
+                "Persian" if b.get("language") == "fa" else "English",
+                len(b.get("notes", [])),
+            ])
+
+        ws.column_dimensions["A"].width = 8
+        ws.column_dimensions["B"].width = 36
+        ws.column_dimensions["C"].width = 24
+        ws.column_dimensions["D"].width = 14
+        ws.column_dimensions["E"].width = 10
+        ws.column_dimensions["F"].width = 10
+        ws.column_dimensions["G"].width = 14
+        ws.column_dimensions["H"].width = 12
+        ws.column_dimensions["I"].width = 14
+
+    write_books_sheet("Read", [b for b in books if b.get("status") == "read"])
+    write_books_sheet("Reading", [b for b in books if b.get("status") == "reading"])
+    write_books_sheet("To Read", [b for b in books if b.get("status") == "toread"])
+    write_books_sheet("All Books", books)
+
+    # Full untruncated Quotes & Notes sheet
+    q_ws = wb.create_sheet(title="Quotes & Notes")
+    q_headers = ["Book ID", "Book Title", "Author", "Shelf", "Type", "Page", "Full Quote / Note"]
+    q_ws.append(q_headers)
+    for col_idx in range(1, len(q_headers) + 1):
+        cell = q_ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+
+    row_cursor = 2
+    for b in books:
+        for n in b.get("notes", []):
+            q_ws.append([
+                b.get("id"),
+                b.get("title", ""),
+                b.get("authors", ""),
+                status_display.get(b.get("status", ""), b.get("status", "")),
+                (n.get("type") or "note").capitalize(),
+                n.get("page") if n.get("page") is not None else "",
+                n.get("text", ""),
+            ])
+            text_cell = q_ws.cell(row=row_cursor, column=7)
+            text_cell.alignment = Alignment(wrap_text=True, vertical="top")
+            row_cursor += 1
+
+    q_ws.column_dimensions["A"].width = 10
+    q_ws.column_dimensions["B"].width = 30
+    q_ws.column_dimensions["C"].width = 22
+    q_ws.column_dimensions["D"].width = 12
+    q_ws.column_dimensions["E"].width = 10
+    q_ws.column_dimensions["F"].width = 10
+    q_ws.column_dimensions["G"].width = 75
+
+    wb.remove(default_ws)
+
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    output.name = f"books_and_quotes_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+    return output
+
+
 # ---------------- KEYBOARDS & CARDS ----------------
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
@@ -434,9 +527,12 @@ def main_menu_keyboard():
         ],
         [
             InlineKeyboardButton("📊 Stats & Wrapped", callback_data="stats_menu"),
+            InlineKeyboardButton("📤 Export Excel", callback_data="export_excel"),
+        ],
+        [
+            InlineKeyboardButton("🏛 3D Book Room", callback_data="open_room"),
             InlineKeyboardButton("🗑 Clear Shelves", callback_data="clear_all_confirm"),
         ],
-        [InlineKeyboardButton("🏛 3D Book Room", callback_data="open_room")],
         [
             InlineKeyboardButton("🔎 Theme Search", callback_data="theme_search_prompt"),
             InlineKeyboardButton("🎯 Pick Next Book", callback_data="pick_next_menu"),
@@ -452,6 +548,7 @@ def main_menu_keyboard():
 def book_detail_keyboard(book):
     bid = book["id"]
     status = book["status"]
+    notes_count = len(book.get("notes", []))
     rows = []
 
     if status == "reading":
@@ -465,9 +562,10 @@ def book_detail_keyboard(book):
         ])
         rows.append([
             InlineKeyboardButton("📝 Add Note/Quote", callback_data=f"add_note:{bid}"),
-            InlineKeyboardButton("⭐ Rate", callback_data=f"rate_menu:{bid}"),
+            InlineKeyboardButton(f"💬 Quotes ({notes_count})", callback_data=f"book_quotes:{bid}"),
         ])
         rows.append([
+            InlineKeyboardButton("⭐ Rate", callback_data=f"rate_menu:{bid}"),
             InlineKeyboardButton("✅ Finish Book", callback_data=f"move:{bid}:read"),
         ])
     elif status == "read":
@@ -477,12 +575,19 @@ def book_detail_keyboard(book):
         ])
         rows.append([
             InlineKeyboardButton("📝 Add Note/Quote", callback_data=f"add_note:{bid}"),
+            InlineKeyboardButton(f"💬 Quotes ({notes_count})", callback_data=f"book_quotes:{bid}"),
+        ])
+        rows.append([
             InlineKeyboardButton("📷 Photo OCR", callback_data=f"ocr_photo:{bid}"),
         ])
     else:  # toread
         rows.append([
             InlineKeyboardButton("📖 Start Reading", callback_data=f"move:{bid}:reading"),
             InlineKeyboardButton("✅ Mark Read", callback_data=f"move:{bid}:read"),
+        ])
+        rows.append([
+            InlineKeyboardButton("📝 Add Note/Quote", callback_data=f"add_note:{bid}"),
+            InlineKeyboardButton(f"💬 Quotes ({notes_count})", callback_data=f"book_quotes:{bid}"),
         ])
         rows.append([
             InlineKeyboardButton("⭐ Rate", callback_data=f"rate_menu:{bid}"),
@@ -514,13 +619,13 @@ async def send_book_card(message_target, book: dict):
     )
     if book["status"] == "reading":
         tot = f" / {book['page_count']}" if book.get("page_count") else ""
-        header += f"🔖 **Page:** {book.get('current_page', 0)}{tot} | 📝 **Notes:** {notes_count}\n"
+        header += f"🔖 **Page:** {book.get('current_page', 0)}{tot} | 💬 **Quotes/Notes:** {notes_count}\n"
         if book.get("last_checkpoint"):
             header += f"📍 **Checkpoint:** {book['last_checkpoint']}\n"
         if book.get("last_recap"):
             header += f"\n🧠 **Recap (up to p. {book.get('current_page', 0)}):**\n{book['last_recap']}\n"
     elif book["status"] == "read":
-        header += f"📝 **Notes/Quotes:** {notes_count}\n\n"
+        header += f"💬 **Quotes/Notes:** {notes_count}\n\n"
         header += f"📖 **Summary:**\n{book.get('summary', 'No summary yet.')}\n"
     else:
         if book.get("page_count"):
@@ -529,13 +634,14 @@ async def send_book_card(message_target, book: dict):
             header += f"\nℹ️ {book['summary'][:450]}\n"
 
     if book.get("notes"):
-        recent = book["notes"][-3:]
+        recent = book["notes"][-2:]
         notes_lines = []
         for n in recent:
             p_tag = f" (p.{n['page']})" if n.get("page") else ""
             kind = "💬" if n.get("type") == "quote" else "🗒"
-            notes_lines.append(f"{kind}{p_tag}: {n['text'][:120]}")
-        header += "\n**Recent Notes & Quotes:**\n" + "\n".join(notes_lines)
+            snippet = " ".join(n["text"].splitlines())[:80]
+            notes_lines.append(f"{kind}{p_tag}: {snippet}…")
+        header += "\n**Latest Quotes/Notes** *(tap 💬 Quotes below to read full text)*:\n" + "\n".join(notes_lines)
 
     kb = book_detail_keyboard(book)
     local_cover = os.path.join(COVERS_DIR, f"{bid}.jpg")
@@ -560,6 +666,76 @@ async def send_book_card(message_target, book: dict):
                 pass
 
     await message_target.reply_text(header[:4000], reply_markup=kb, parse_mode="Markdown")
+
+
+async def send_book_quotes_list(message_target, book: dict):
+    """Lists all quotes/notes for a book with individual buttons to open the full untruncated text."""
+    bid = book["id"]
+    notes = book.get("notes", [])
+    if not notes:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📝 Add Note/Quote", callback_data=f"add_note:{bid}")],
+            [InlineKeyboardButton("🔙 Back to Book", callback_data=f"view:{bid}")],
+        ])
+        await message_target.reply_text(
+            f"No quotes or notes saved yet for **{book['title']}**.",
+            reply_markup=kb,
+            parse_mode="Markdown",
+        )
+        return
+
+    lines = [f"💬 **Quotes & Notes — {book['title']}** ({len(notes)} total)\nTap a button below to read the full text:\n"]
+    kb_rows = []
+    for idx, n in enumerate(notes):
+        p_tag = f" (p.{n['page']})" if n.get("page") else ""
+        kind = "💬" if n.get("type") == "quote" else "🗒"
+        preview = " ".join((n.get("text") or "").splitlines())[:65]
+        lines.append(f"**{idx + 1}.** {kind}{p_tag}: {preview}…")
+        btn_label = f"📖 Full #{idx + 1}{p_tag}: {preview[:26]}"
+        kb_rows.append([InlineKeyboardButton(btn_label, callback_data=f"read_quote:{bid}:{idx}")])
+
+    kb_rows.append([
+        InlineKeyboardButton("📝 Add New", callback_data=f"add_note:{bid}"),
+        InlineKeyboardButton("🔙 Back to Book", callback_data=f"view:{bid}"),
+    ])
+
+    await message_target.reply_text(
+        "\n".join(lines)[:4000],
+        reply_markup=InlineKeyboardMarkup(kb_rows),
+        parse_mode="Markdown",
+    )
+
+
+async def send_full_quote_detail(message_target, book: dict, idx: int):
+    """Displays the complete, untruncated quote or note in its own message."""
+    bid = book["id"]
+    notes = book.get("notes", [])
+    if idx < 0 or idx >= len(notes):
+        await message_target.reply_text("⚠️ Quote not found.")
+        return
+
+    n = notes[idx]
+    p_tag = f" • Page {n['page']}" if n.get("page") else ""
+    kind_label = "Quote" if n.get("type") == "quote" else "Note"
+    full_text = n.get("text", "")
+
+    header = f"📖 {book['title']} — {kind_label} #{idx + 1}{p_tag}\n\n"
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📚 All Book Quotes", callback_data=f"book_quotes:{bid}"),
+            InlineKeyboardButton("🗑 Delete This Quote", callback_data=f"del_quote:{bid}:{idx}"),
+        ],
+        [InlineKeyboardButton("🔙 Back to Book", callback_data=f"view:{bid}")],
+    ])
+
+    combined = header + full_text
+    if len(combined) <= 4000:
+        await message_target.reply_text(combined, reply_markup=kb)
+    else:
+        for start_i in range(0, len(combined), 3900):
+            chunk = combined[start_i:start_i + 3900]
+            is_last = (start_i + 3900) >= len(combined)
+            await message_target.reply_text(chunk, reply_markup=kb if is_last else None)
 
 
 async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_TYPE, meta: dict, status: str):
@@ -722,6 +898,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await target.reply_text(text, reply_markup=main_menu_keyboard(), parse_mode="Markdown")
 
 
+async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target = update.message or update.callback_query.message
+    excel_file = build_library_excel_bytes()
+    await target.reply_document(
+        document=excel_file,
+        caption="📤 Exported **Read**, **Reading**, **To Read**, **All Books**, and **Full Quotes & Notes** (.xlsx).",
+        parse_mode="Markdown",
+    )
+
+
 async def room_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = update.message or update.callback_query.message
     ok, status_msg = ensure_room_server_running()
@@ -756,8 +942,46 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "main_menu":
         await start(update, context)
 
+    elif data == "export_excel":
+        await export_command(update, context)
+
     elif data == "open_room":
         await room_command(update, context)
+
+    elif data.startswith("book_quotes:"):
+        bid = int(data.split(":")[1])
+        context.user_data["active_book_id"] = bid
+        book = get_book_by_id(bid)
+        if not book:
+            await query.message.reply_text("Book not found.")
+            return
+        await send_book_quotes_list(query.message, book)
+
+    elif data.startswith("read_quote:"):
+        _, bid_str, idx_str = data.split(":")
+        bid, idx = int(bid_str), int(idx_str)
+        context.user_data["active_book_id"] = bid
+        book = get_book_by_id(bid)
+        if not book:
+            await query.message.reply_text("Book not found.")
+            return
+        await send_full_quote_detail(query.message, book, idx)
+
+    elif data.startswith("del_quote:"):
+        _, bid_str, idx_str = data.split(":")
+        bid, idx = int(bid_str), int(idx_str)
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                notes = b.get("notes", [])
+                if 0 <= idx < len(notes):
+                    notes.pop(idx)
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text("🗑 Quote deleted.")
+            await send_book_quotes_list(query.message, target)
 
     elif data.startswith("bulk_excel:"):
         status = data.split(":")[1]
@@ -857,19 +1081,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         target = None
+        new_idx = 0
         for b in db["books"]:
             if b["id"] == bid:
-                b.setdefault("notes", []).append({
+                notes = b.setdefault("notes", [])
+                notes.append({
                     "page": b.get("current_page"),
                     "type": "quote",
                     "text": ocr_text,
                 })
+                new_idx = len(notes) - 1
                 target = b
         save_db(db)
         if target:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{target['id']}:{new_idx}")],
+                *book_detail_keyboard(target).inline_keyboard,
+            ])
             await query.message.reply_text(
                 f"📌 Saved scanned text as a quote on **{target['title']}**.",
-                reply_markup=book_detail_keyboard(target),
+                reply_markup=kb,
                 parse_mode="Markdown",
             )
         else:
@@ -883,19 +1114,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         db = load_db()
         target = None
+        new_idx = 0
         for b in db["books"]:
             if b["id"] == bid:
-                b.setdefault("notes", []).append({
+                notes = b.setdefault("notes", [])
+                notes.append({
                     "page": b.get("current_page"),
                     "type": "quote",
                     "text": ocr_text,
                 })
+                new_idx = len(notes) - 1
                 target = b
         save_db(db)
         if target:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{target['id']}:{new_idx}")],
+                *book_detail_keyboard(target).inline_keyboard,
+            ])
             await query.message.reply_text(
                 f"📌 Saved scanned text as a quote on **{target['title']}**.",
-                reply_markup=book_detail_keyboard(target),
+                reply_markup=kb,
                 parse_mode="Markdown",
             )
 
@@ -1458,18 +1696,24 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db = load_db()
         target = None
         prev_page = 0
+        new_idx = 0
         for b in db["books"]:
             if b["id"] == bid:
                 prev_page = b.get("current_page") or 0
-                b.setdefault("notes", []).append({
+                notes = b.setdefault("notes", [])
+                notes.append({
                     "page": detected_page or prev_page,
                     "type": "quote",
                     "text": extracted_text,
                 })
+                new_idx = len(notes) - 1
                 target = b
         save_db(db)
 
         buttons = []
+        if target:
+            buttons.append([InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{bid}:{new_idx}")])
+
         page_note = ""
         if detected_page and target and target["status"] == "reading" and detected_page > prev_page:
             page_note = f"\n🔖 Detected **page {detected_page}** (you were on p. {prev_page})"
@@ -1715,20 +1959,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         db = load_db()
         target = None
+        new_idx = 0
         for b in db["books"]:
             if b["id"] == bid:
                 page_val = page_val or b.get("current_page")
-                b.setdefault("notes", []).append({
+                notes = b.setdefault("notes", [])
+                notes.append({
                     "page": page_val,
-                    "type": "note",
+                    "type": "quote",
                     "text": clean_note,
                 })
+                new_idx = len(notes) - 1
                 target = b
         save_db(db)
         if target:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{target['id']}:{new_idx}")],
+                *book_detail_keyboard(target).inline_keyboard,
+            ])
             await update.message.reply_text(
-                f"📝 Saved note on **{target['title']}**.",
-                reply_markup=book_detail_keyboard(target),
+                f"📝 Saved quote/note on **{target['title']}**.",
+                reply_markup=kb,
                 parse_mode="Markdown",
             )
 
@@ -1843,6 +2094,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("export", export_command))
     app.add_handler(CommandHandler("room", room_command))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
