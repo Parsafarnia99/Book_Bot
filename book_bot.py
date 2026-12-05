@@ -304,6 +304,38 @@ def generate_progress_recap(title, author, current_page, total_pages, lang="en",
         return f"Could not generate recap right now ({e})."
 
 
+def extract_bilingual_text_from_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> str:
+    """Extracts verbatim English and/or Persian text from an image without translating."""
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = (
+        "You are a precise bilingual OCR engine for English and Persian (Farsi). "
+        "Transcribe ALL visible text in the image accurately and verbatim in its original language "
+        "(English, Persian, or mixed English and Persian). "
+        "Do NOT translate Persian to English or English to Persian. "
+        "Do NOT paraphrase, summarize, or fix wording—preserve spelling, line breaks, and punctuation "
+        "as closely as possible. If text is partially illegible, mark unclear words with [?]. "
+        "Output ONLY the transcribed text."
+    )
+    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+
+    last_error = None
+    for model_name in GEMINI_MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[image_part, prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                ),
+            )
+            if response and response.text:
+                return response.text.strip()
+        except Exception as e:
+            last_error = e
+            continue
+
+    raise RuntimeError(f"OCR failed across configured models: {last_error}")
+
 def ocr_book_photo(img_bytes: bytes) -> dict:
     """Extracts quote/passage text and optional page number from a photo (English or Persian)."""
     prompt = (
@@ -415,7 +447,7 @@ def main_menu_keyboard():
         [
             InlineKeyboardButton("📊 Stats & Wrapped", callback_data="stats_menu"),
             InlineKeyboardButton("🏛 3D Book Room", callback_data="open_room"),
-        ],
+        ],InlineKeyboardButton("📷 Photo → Text (EN/FA)", callback_data="scan_photo_mode"),
     ])
 
 
@@ -737,6 +769,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
 
+    elif data == "scan_photo_mode":
+        context.user_data.clear()
+        context.user_data["awaiting"] = "ocr_photo_to_text"
+        await query.message.reply_text(
+            "📷 **Photo to Text (English & Persian)**\n"
+            "Send a photo of a book page, quote, or note—I will extract the text in its original language.",
+            parse_mode="Markdown",
+        )
+    
     elif data.startswith("shelf:"):
         _, status, page_str = data.split(":")
         page = int(page_str)
@@ -1182,14 +1223,38 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = context.user_data.get("awaiting")
-    target_status = context.user_data.get("target_status", "read")
-    bid = context.user_data.get("target_book_id")
-    if not state or not bid:
-        await update.message.reply_text(
-            "Open a book first and tap **📷 Photo OCR** or **🖼 Set Cover Photo**.",
-            parse_mode="Markdown",
-        )
+    if context.user_data.get("awaiting") == "ocr_photo_to_text":
+        context.user_data.clear()
+        photo = update.message.photo[-1]
+        tg_file = await photo.get_file()
+        image_bytes = bytes(await tg_file.download_as_bytearray())
+
+        status_msg = await update.message.reply_text("🔍 Scanning photo (EN / FA)...")
+        try:
+            extracted = extract_bilingual_text_from_image(image_bytes, mime_type="image/jpeg")
+        except Exception as e:
+            await status_msg.edit_text(f"⚠️ Could not read text from photo: `{e}`", parse_mode="Markdown")
+            return
+
+        if not extracted:
+            await status_msg.edit_text("⚠️ No readable English or Persian text found in that photo.")
+            return
+
+        context.user_data["last_ocr_text"] = extracted
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📌 Save as Quote / Note", callback_data="save_ocr_quote")],
+            [InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")],
+        ])
+
+        await status_msg.delete()
+        # Telegram messages cap around 4096 characters; chunk if long
+        for i in range(0, len(extracted), 3900):
+            chunk = extracted[i:i + 3900]
+            is_last = (i + 3900) >= len(extracted)
+            await update.message.reply_text(
+                chunk,
+                reply_markup=kb if is_last else None,
+            )
         return
 
     
