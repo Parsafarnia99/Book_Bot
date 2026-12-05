@@ -1224,6 +1224,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("awaiting")
+    bid = (
+        context.user_data.get("quote_book_id")
+        or context.user_data.get("active_book_id")
+        or context.user_data.get("selected_book_id")
+    )
+    
+    if not bid:
+        await status_msg.edit_text(
+            "⚠️ No book was selected for this quote. Please open a book first and try scanning the quote again."
+        )
+        return
     if state == "ocr_photo_to_text":
         context.user_data.clear()
         photo = update.message.photo[-1]
