@@ -1223,7 +1223,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("awaiting") == "ocr_photo_to_text":
+    state = context.user_data.get("awaiting")
+    if state == "ocr_photo_to_text":
         context.user_data.clear()
         photo = update.message.photo[-1]
         tg_file = await photo.get_file()
@@ -1247,7 +1248,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
 
         await status_msg.delete()
-        # Telegram messages cap around 4096 characters; chunk if long
         for i in range(0, len(extracted), 3900):
             chunk = extracted[i:i + 3900]
             is_last = (i + 3900) >= len(extracted)
