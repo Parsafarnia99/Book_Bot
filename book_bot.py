@@ -1,23 +1,24 @@
+import io
 import json
 import os
 import re
 import socket
 import subprocess
-import io
-import openpyxl
 import time
 from datetime import datetime
+
+import openpyxl
 import requests
 from google import genai
 from google.genai import types
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
-    CommandHandler,
     CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
     MessageHandler,
     filters,
-    ContextTypes,
 )
 
 # ================= CONFIGURATION =================
@@ -583,6 +584,7 @@ async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_T
     }
     db["books"].append(new_book)
     save_db(db)
+    context.user_data["active_book_id"] = new_id
 
     if status == "reading":
         context.user_data["awaiting"] = "update_page"
@@ -595,48 +597,7 @@ async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_T
         await send_book_card(message_target, new_book)
 
 
-# ---------------- HANDLERS ----------------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
-    db = load_db()
-    books = db["books"]
-    text = (
-        f"📚 **Personal Book Tracker & Memory Agent**\n\n"
-        f"• **Reading:** {sum(1 for b in books if b['status'] == 'reading')}\n"
-        f"• **Read:** {sum(1 for b in books if b['status'] == 'read')}\n"
-        f"• **To Read:** {sum(1 for b in books if b['status'] == 'toread')}\n"
-        f"• **Total:** {len(books)}"
-    )
-    target = update.message or update.callback_query.message
-    await target.reply_text(text, reply_markup=main_menu_keyboard(), parse_mode="Markdown")
-
-
-async def room_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    target = update.message or update.callback_query.message
-    ok, status_msg = ensure_room_server_running()
-
-    if ok:
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")],
-        ])
-        await target.reply_text(
-            f"🏛 **3D Reading Room** ({status_msg})\n"
-            f"Open in your browser: {ROOM_URL}\n\n"
-            f"• **Shelves:** Finished books (`Read`)\n"
-            f"• **Desk:** Unfinished books (`Reading`) with current page & recap\n"
-            f"• **Walk Mode:** Click **Enter Walk Mode**, move with **WASD**, press **ESC** to click books",
-            reply_markup=kb,
-            parse_mode="Markdown",
-        )
-    else:
-        await target.reply_text(
-            f"⚠️ Could not start the local server on port `{ROOM_PORT}`: `{status_msg}`.\n"
-            f"Run manually in your folder: `python -m http.server {ROOM_PORT}`",
-            reply_markup=main_menu_keyboard(),
-            parse_mode="Markdown",
-        )
-
-
+# ---------------- EXCEL IMPORT HELPERS ----------------
 def _normalize_status(val: str, fallback: str) -> str:
     s = (val or "").strip().lower()
     if s in ("read", "finished", "done", "خوانده شده", "خوانده"):
@@ -692,7 +653,6 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
         elif h in notes_aliases:
             col_map["notes"] = idx
 
-    # Fallback if there is no header row and column A has titles
     if "title" not in col_map:
         col_map["title"] = 0
         start_row = 0
@@ -744,6 +704,48 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
         })
 
     return parsed
+
+
+# ---------------- HANDLERS ----------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    db = load_db()
+    books = db["books"]
+    text = (
+        f"📚 **Personal Book Tracker & Memory Agent**\n\n"
+        f"• **Reading:** {sum(1 for b in books if b['status'] == 'reading')}\n"
+        f"• **Read:** {sum(1 for b in books if b['status'] == 'read')}\n"
+        f"• **To Read:** {sum(1 for b in books if b['status'] == 'toread')}\n"
+        f"• **Total:** {len(books)}"
+    )
+    target = update.message or update.callback_query.message
+    await target.reply_text(text, reply_markup=main_menu_keyboard(), parse_mode="Markdown")
+
+
+async def room_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target = update.message or update.callback_query.message
+    ok, status_msg = ensure_room_server_running()
+
+    if ok:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")],
+        ])
+        await target.reply_text(
+            f"🏛 **3D Reading Room** ({status_msg})\n"
+            f"Open in your browser: {ROOM_URL}\n\n"
+            f"• **Shelves:** Finished books (`Read`)\n"
+            f"• **Desk:** Unfinished books (`Reading`) with current page & recap\n"
+            f"• **Walk Mode:** Click **Enter Walk Mode**, move with **WASD**, press **ESC** to click books",
+            reply_markup=kb,
+            parse_mode="Markdown",
+        )
+    else:
+        await target.reply_text(
+            f"⚠️ Could not start the local server on port `{ROOM_PORT}`: `{status_msg}`.\n"
+            f"Run manually in your folder: `python -m http.server {ROOM_PORT}`",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="Markdown",
+        )
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -814,10 +816,1043 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "scan_photo_mode":
+        saved_book_id = context.user_data.get("active_book_id") or context.user_data.get("target_book_id")
         context.user_data.clear()
+        if saved_book_id:
+            context.user_data["active_book_id"] = saved_book_id
         context.user_data["awaiting"] = "ocr_photo_to_text"
         await query.message.reply_text(
             "📷 **Photo to Text (English & Persian)**\n"
             "Send a photo of a book page, quote, or note—I will extract the text in its original language.",
             parse_mode="Markdown",
         )
+
+    elif data == "save_ocr_quote":
+        ocr_text = context.user_data.get("last_ocr_text", "").strip()
+        bid = (
+            context.user_data.get("target_book_id")
+            or context.user_data.get("active_book_id")
+            or context.user_data.get("quote_book_id")
+            or context.user_data.get("selected_book_id")
+        )
+        if not ocr_text:
+            await query.message.reply_text("⚠️ No scanned text found to save. Scan a photo first.")
+            return
+
+        db = load_db()
+        if not db["books"]:
+            await query.message.reply_text("⚠️ Your library has no books yet.", reply_markup=main_menu_keyboard())
+            return
+
+        if not bid:
+            kb_rows = [
+                [InlineKeyboardButton(b["title"][:42], callback_data=f"save_ocr_to:{b['id']}")]
+                for b in db["books"][:10]
+            ]
+            kb_rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")])
+            await query.message.reply_text(
+                "Choose which book to save this text as a quote/note on:",
+                reply_markup=InlineKeyboardMarkup(kb_rows),
+            )
+            return
+
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b.setdefault("notes", []).append({
+                    "page": b.get("current_page"),
+                    "type": "quote",
+                    "text": ocr_text,
+                })
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text(
+                f"📌 Saved scanned text as a quote on **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+        else:
+            await query.message.reply_text("⚠️ Selected book not found.", reply_markup=main_menu_keyboard())
+
+    elif data.startswith("save_ocr_to:"):
+        bid = int(data.split(":")[1])
+        ocr_text = context.user_data.get("last_ocr_text", "").strip()
+        if not ocr_text:
+            await query.message.reply_text("⚠️ Scanned text expired. Please scan the photo again.")
+            return
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b.setdefault("notes", []).append({
+                    "page": b.get("current_page"),
+                    "type": "quote",
+                    "text": ocr_text,
+                })
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text(
+                f"📌 Saved scanned text as a quote on **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif data.startswith("fetch_cover:"):
+        bid = int(data.split(":")[1])
+        context.user_data["active_book_id"] = bid
+        book = get_book_by_id(bid)
+        if not book:
+            await query.message.reply_text("Book not found.")
+            return
+        msg = await query.message.reply_text("🔍 Searching cover...")
+        cands = search_book_candidates(f"{book['title']} {book['authors']}", max_results=3)
+        found_url = next((c["cover_url"] for c in cands if c.get("cover_url")), "")
+        if not found_url:
+            await msg.edit_text("⚠️ No cover found automatically. You can tap **🖼 Set Cover Photo** to upload one.")
+            return
+        db = load_db()
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["cover_url"] = found_url
+                book = b
+        save_db(db)
+        await msg.delete()
+        await send_book_card(query.message, book)
+
+    elif data == "clear_all_confirm":
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("⚠️ Yes, Wipe All Shelves", callback_data="clear_all_execute"),
+                InlineKeyboardButton("❌ Cancel", callback_data="main_menu"),
+            ]
+        ])
+        await query.message.reply_text(
+            "⚠️ **Clear all shelves?**\nThis removes every book from Reading, Read, and To Read (a backup is still saved in `backups/`).",
+            reply_markup=kb,
+            parse_mode="Markdown",
+        )
+
+    elif data == "clear_all_execute":
+        context.user_data.clear()
+        save_db({"books": []})
+        await query.message.reply_text(
+            "🧹 All shelves cleared. You can start adding books fresh!",
+            reply_markup=main_menu_keyboard(),
+        )
+
+    elif data == "bulk_import_menu":
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("📊 Excel → Read", callback_data="bulk_excel:read"),
+                InlineKeyboardButton("📊 Excel → To Read", callback_data="bulk_excel:toread"),
+            ],
+            [
+                InlineKeyboardButton("📋 Paste List → Read", callback_data="bulk_text:read"),
+                InlineKeyboardButton("📋 Paste List → To Read", callback_data="bulk_text:toread"),
+            ],
+            [
+                InlineKeyboardButton("📷 Shelf Photo → Read", callback_data="bulk_photo:read"),
+                InlineKeyboardButton("📷 Shelf Photo → To Read", callback_data="bulk_photo:toread"),
+            ],
+            [InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")],
+        ])
+        await query.message.reply_text(
+            "📥 **Bulk Import (100+ Books Fast)**\n\n"
+            "• **Paste List:** Send 10–50 titles at once (one per line, e.g. `1984 - George Orwell - 5`)\n"
+            "• **Shelf Photo:** Snap a photo of your physical bookshelf and I'll scan every spine automatically",
+            reply_markup=kb,
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("bulk_text:"):
+        status = data.split(":")[1]
+        context.user_data["awaiting"] = "bulk_text_list"
+        context.user_data["target_status"] = status
+        await query.message.reply_text(
+            f"📋 Paste your list for **{status.upper()}** (one book per line).\n"
+            "Optional format: `Title - Author - Rating(1-5)`\n"
+            "Example:\n`The Brothers Karamazov - Dostoevsky - 5`\n`بوف کور - صادق هدایت - 5`\n`Dune`",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("bulk_photo:"):
+        status = data.split(":")[1]
+        context.user_data["awaiting"] = "bulk_shelf_photo"
+        context.user_data["target_status"] = status
+        await query.message.reply_text(
+            f"📷 Send a clear **photo of your bookshelf or stack of books** to add to **{status.upper()}**:",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("view:"):
+        bid = int(data.split(":")[1])
+        context.user_data["active_book_id"] = bid
+        context.user_data["target_book_id"] = bid
+        book = get_book_by_id(bid)
+        if not book:
+            await query.message.reply_text("Book not found.")
+            return
+        await send_book_card(query.message, book)
+
+    elif data == "add_book_prompt":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📖 Currently Reading", callback_data="add_to:reading")],
+            [InlineKeyboardButton("✅ Already Read", callback_data="add_to:read")],
+            [InlineKeyboardButton("🛒 Bought / To Read", callback_data="add_to:toread")],
+            [InlineKeyboardButton("🏠 Cancel", callback_data="main_menu")],
+        ])
+        await query.message.reply_text("Choose a shelf:", reply_markup=kb)
+
+    elif data.startswith("add_to:"):
+        status = data.split(":")[1]
+        context.user_data["awaiting"] = "new_book_title"
+        context.user_data["target_status"] = status
+        await query.message.reply_text("✍️ Send the **Book Title** (English or فارسی):", parse_mode="Markdown")
+
+    elif data.startswith("pick_cand:"):
+        choice = data.split(":")[1]
+        status = context.user_data.get("target_status", "toread")
+        candidates = context.user_data.get("pending_candidates", [])
+        raw_title = context.user_data.get("pending_title", "Untitled")
+        raw_author = context.user_data.get("pending_author", "") or "Unknown Author"
+        context.user_data.clear()
+
+        if choice == "exact":
+            meta = {
+                "title": raw_title,
+                "authors": raw_author,
+                "page_count": 0,
+                "description": "",
+                "cover_url": "",
+                "language": detect_language(raw_title),
+            }
+        else:
+            idx = int(choice)
+            if idx >= len(candidates):
+                await query.message.reply_text("⚠️ Selection expired. Please add the book again.")
+                return
+            meta = candidates[idx]
+            if raw_author != "Unknown Author" and (not meta.get("authors") or meta["authors"] == "Unknown Author"):
+                meta["authors"] = raw_author
+
+        await finalize_and_save_book(query.message, context, meta, status)
+
+    elif data == "retry_with_author":
+        status = context.user_data.get("target_status", "toread")
+        context.user_data.clear()
+        context.user_data["awaiting"] = "new_book_title"
+        context.user_data["target_status"] = status
+        await query.message.reply_text(
+            "✍️ Send the **Book Title** first:",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("upd_page:"):
+        bid = int(data.split(":")[1])
+        context.user_data["awaiting"] = "update_page"
+        context.user_data["target_book_id"] = bid
+        context.user_data["active_book_id"] = bid
+        await query.message.reply_text("🔢 Enter the **page number** you are on:", parse_mode="Markdown")
+
+    elif data.startswith("checkpoint:"):
+        bid = int(data.split(":")[1])
+        context.user_data["awaiting"] = "checkpoint_input"
+        context.user_data["target_book_id"] = bid
+        context.user_data["active_book_id"] = bid
+        await query.message.reply_text(
+            "📍 Send page and chapter/section note, e.g.:\n`142 - Finished Part II: The Harbor`",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("jump_page:"):
+        _, bid_str, page_str = data.split(":")
+        bid, new_page = int(bid_str), int(page_str)
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["current_page"] = new_page
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text(
+                f"⏭ Bookmark jumped to **page {new_page}** for **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif data.startswith("recap:"):
+        bid = int(data.split(":")[1])
+        book = get_book_by_id(bid)
+        if not book or book.get("current_page", 0) <= 0:
+            await query.message.reply_text("⚠️ Update your current page first.")
+            return
+        msg = await query.message.reply_text("⏳ Generating spoiler-free recap...")
+        recap = generate_progress_recap(
+            book["title"],
+            book["authors"],
+            book["current_page"],
+            book.get("page_count", 0),
+            book.get("language", "en"),
+            book.get("last_checkpoint", ""),
+        )
+        db = load_db()
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["last_recap"] = recap
+        save_db(db)
+        await msg.edit_text(
+            f"🧠 **{book['title']} — Recap (up to p. {book['current_page']}):**\n\n{recap}",
+            reply_markup=book_detail_keyboard(book),
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("refresh_sum:"):
+        bid = int(data.split(":")[1])
+        book = get_book_by_id(bid)
+        msg = await query.message.reply_text("⏳ Updating book summary...")
+        summary = generate_finished_summary(
+            book["title"], book["authors"], book.get("summary", ""), book.get("language", "en")
+        )
+        db = load_db()
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["summary"] = summary
+        save_db(db)
+        await msg.edit_text(
+            f"📝 **{book['title']} — Summary:**\n\n{summary}",
+            reply_markup=book_detail_keyboard(book),
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("rate_menu:"):
+        bid = int(data.split(":")[1])
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("1⭐", callback_data=f"set_rate:{bid}:1"),
+                InlineKeyboardButton("2⭐", callback_data=f"set_rate:{bid}:2"),
+                InlineKeyboardButton("3⭐", callback_data=f"set_rate:{bid}:3"),
+                InlineKeyboardButton("4⭐", callback_data=f"set_rate:{bid}:4"),
+                InlineKeyboardButton("5⭐", callback_data=f"set_rate:{bid}:5"),
+            ]
+        ])
+        await query.message.reply_text("Select your star rating:", reply_markup=kb)
+
+    elif data.startswith("set_rate:"):
+        _, bid_str, rating_str = data.split(":")
+        bid, rating = int(bid_str), int(rating_str)
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["rating"] = rating
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text(
+                f"Saved **{'⭐' * rating}** for **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif data.startswith("add_note:"):
+        bid = int(data.split(":")[1])
+        context.user_data["awaiting"] = "note_text"
+        context.user_data["target_book_id"] = bid
+        context.user_data["active_book_id"] = bid
+        await query.message.reply_text(
+            "✍️ Type your note or quote.\nOptional: prefix with page like `p.84: your quote here`.",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("ocr_photo:"):
+        bid = int(data.split(":")[1])
+        context.user_data["awaiting"] = "ocr_photo"
+        context.user_data["target_book_id"] = bid
+        context.user_data["active_book_id"] = bid
+        await query.message.reply_text(
+            "📷 Send a **photo of the book page** to extract text and detect the page number.",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("set_cover:"):
+        bid = int(data.split(":")[1])
+        context.user_data["awaiting"] = "cover_photo"
+        context.user_data["target_book_id"] = bid
+        context.user_data["active_book_id"] = bid
+        await query.message.reply_text(
+            "🖼 Send a **photo of the book cover** to save it locally for this book.",
+            parse_mode="Markdown",
+        )
+
+    elif data.startswith("toggle_lang:"):
+        bid = int(data.split(":")[1])
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["language"] = "fa" if b.get("language") == "en" else "en"
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text(
+                f"🌐 Language set to **{'Persian (فارسی)' if target['language'] == 'fa' else 'English'}** for **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif data == "theme_search_prompt":
+        context.user_data["awaiting"] = "theme_search"
+        await query.message.reply_text(
+            "🔎 Ask a question or enter a theme across your library (e.g., *'Which books cover habits or decision-making?'*):",
+            parse_mode="Markdown",
+        )
+
+    elif data == "pick_next_menu":
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🇬🇧 English", callback_data="pick_next:English"),
+                InlineKeyboardButton("🇮🇷 Persian (فارسی)", callback_data="pick_next:Persian (فارسی)"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Shorter Reads", callback_data="pick_next:Shorter book (< 260 pages)"),
+                InlineKeyboardButton("📚 Deep / Longer", callback_data="pick_next:Longer / in-depth book"),
+            ],
+            [InlineKeyboardButton("✨ Best Match for My Taste", callback_data="pick_next:Best match based on my top-rated books")],
+        ])
+        await query.message.reply_text("🎯 **What Should I Read Next?** Pick a filter:", reply_markup=kb, parse_mode="Markdown")
+
+    elif data.startswith("pick_next:"):
+        criteria = data.split(":", 1)[1]
+        db = load_db()
+        to_read = [b for b in db["books"] if b["status"] == "toread"]
+        if not to_read:
+            await query.message.reply_text("Your **To Read** shelf is empty.", reply_markup=main_menu_keyboard(), parse_mode="Markdown")
+            return
+        read_books = [b for b in db["books"] if b["status"] == "read"]
+        msg = await query.message.reply_text("🎯 Ranking your To Read shelf...")
+        try:
+            result = smart_next_book_pick(to_read, read_books, criteria)
+            await msg.edit_text(result[:4000], reply_markup=main_menu_keyboard(), parse_mode="Markdown")
+        except Exception as e:
+            await msg.edit_text(
+                f"⚠️ Couldn't pick right now (Gemini busy/error: `{e}`). Try again in a moment.",
+                reply_markup=main_menu_keyboard(),
+                parse_mode="Markdown",
+            )
+
+    elif data == "stats_menu":
+        db = load_db()
+        books = db["books"]
+        read_b = [b for b in books if b["status"] == "read"]
+        reading_b = [b for b in books if b["status"] == "reading"]
+        toread_b = [b for b in books if b["status"] == "toread"]
+
+        pages_finished = sum(b.get("page_count") or 0 for b in read_b)
+        pages_in_progress = sum(b.get("current_page") or 0 for b in reading_b)
+        total_pages_read = pages_finished + pages_in_progress
+
+        fa_count = sum(1 for b in books if b.get("language") == "fa")
+        en_count = sum(1 for b in books if b.get("language", "en") == "en")
+
+        rated = [b["rating"] for b in books if b.get("rating")]
+        avg_rating = f"{sum(rated)/len(rated):.1f} / 5" if rated else "N/A"
+
+        top_books = sorted([b for b in read_b if b.get("rating")], key=lambda x: x["rating"], reverse=True)[:3]
+        top_str = "\n".join(f"• {b['title']} ({'⭐' * b['rating']})" for b in top_books) or "• None rated yet"
+
+        stats_text = (
+            f"📊 **Reading Stats & Wrapped**\n\n"
+            f"• **Finished:** {len(read_b)} | **Reading:** {len(reading_b)} | **To Read:** {len(toread_b)}\n"
+            f"• **Pages Read (est.):** {total_pages_read:,}\n"
+            f"• **Languages:** {en_count} English, {fa_count} Persian (فارسی)\n"
+            f"• **Average Rating:** {avg_rating}\n\n"
+            f"🏆 **Top-Rated Finished Books:**\n{top_str}"
+        )
+        await query.message.reply_text(stats_text, reply_markup=main_menu_keyboard(), parse_mode="Markdown")
+
+    elif data.startswith("move:"):
+        _, bid_str, new_status = data.split(":")
+        bid = int(bid_str)
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["status"] = new_status
+                if new_status == "read" and not b.get("summary"):
+                    b["summary"] = generate_finished_summary(
+                        b["title"], b["authors"], b.get("summary", ""), b.get("language", "en")
+                    )
+                target = b
+        save_db(db)
+        if target:
+            await query.message.reply_text(
+                f"✅ Moved **{target['title']}** to **{new_status.upper()}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif data.startswith("delete:"):
+        bid = int(data.split(":")[1])
+        db = load_db()
+        db["books"] = [b for b in db["books"] if b["id"] != bid]
+        save_db(db)
+        local_cover = os.path.join(COVERS_DIR, f"{bid}.jpg")
+        if os.path.exists(local_cover):
+            os.remove(local_cover)
+        await query.message.reply_text("🗑 Book removed.", reply_markup=main_menu_keyboard())
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data.get("awaiting")
+    bid = (
+        context.user_data.get("target_book_id")
+        or context.user_data.get("active_book_id")
+        or context.user_data.get("quote_book_id")
+        or context.user_data.get("selected_book_id")
+    )
+
+    if state == "ocr_photo_to_text":
+        saved_book_id = bid
+        context.user_data.clear()
+        if saved_book_id:
+            context.user_data["active_book_id"] = saved_book_id
+
+        photo = update.message.photo[-1]
+        tg_file = await photo.get_file()
+        image_bytes = bytes(await tg_file.download_as_bytearray())
+
+        status_msg = await update.message.reply_text("🔍 Scanning photo (EN / FA)...")
+        try:
+            extracted = extract_bilingual_text_from_image(image_bytes, mime_type="image/jpeg")
+        except Exception as e:
+            await status_msg.edit_text(f"⚠️ Could not read text from photo: `{e}`", parse_mode="Markdown")
+            return
+
+        if not extracted:
+            await status_msg.edit_text("⚠️ No readable English or Persian text found in that photo.")
+            return
+
+        context.user_data["last_ocr_text"] = extracted
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📌 Save as Quote / Note", callback_data="save_ocr_quote")],
+            [InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")],
+        ])
+
+        await status_msg.delete()
+        for i in range(0, len(extracted), 3900):
+            chunk = extracted[i:i + 3900]
+            is_last = (i + 3900) >= len(extracted)
+            await update.message.reply_text(
+                chunk,
+                reply_markup=kb if is_last else None,
+            )
+        return
+
+    photo_obj = update.message.photo[-1]
+    tg_file = await photo_obj.get_file()
+    img_bytes = bytes(await tg_file.download_as_bytearray())
+
+    if state == "bulk_shelf_photo":
+        target_status = context.user_data.get("target_status") or context.user_data.get("shelf_status") or "reading"
+        context.user_data.clear()
+        msg = await update.message.reply_text("🔍 Scanning bookshelf spines with Gemini Vision...")
+        try:
+            detected = extract_books_from_shelf_photo(img_bytes)
+        except Exception as e:
+            await msg.edit_text(f"⚠️ Could not scan shelf photo (`{e}`). Try a closer photo.")
+            return
+
+        if not detected:
+            await msg.edit_text("⚠️ No readable book spines detected. Try better lighting or a closer angle.")
+            return
+
+        db = load_db()
+        existing_titles = {b["title"].strip().lower() for b in db["books"]}
+        next_id = max([b["id"] for b in db["books"]], default=0) + 1
+        added_lines = []
+
+        for item in detected:
+            q = f"{item['title']} {item['author']}".strip()
+            cands = search_book_candidates(q, max_results=1)
+            meta = cands[0] if cands else {
+                "title": item["title"],
+                "authors": item["author"] or "Unknown Author",
+                "page_count": 0,
+                "description": "",
+                "cover_url": "",
+                "language": item["language"],
+            }
+            if meta["title"].strip().lower() in existing_titles:
+                continue
+            existing_titles.add(meta["title"].strip().lower())
+
+            db["books"].append({
+                "id": next_id,
+                "title": meta["title"],
+                "authors": meta["authors"],
+                "status": target_status,
+                "language": meta["language"],
+                "page_count": meta["page_count"],
+                "current_page": 0,
+                "rating": None,
+                "cover_url": meta["cover_url"],
+                "summary": meta["description"],
+                "last_recap": "",
+                "last_checkpoint": "",
+                "checkpoints": [],
+                "notes": [],
+            })
+            added_lines.append(f"• {meta['title']} — *{meta['authors']}*")
+            next_id += 1
+
+        save_db(db)
+        preview = "\n".join(added_lines[:25]) or "All detected books were already in your library."
+        await msg.edit_text(
+            f"✅ **Imported {len(added_lines)} books** to **{target_status.upper()}**:\n\n{preview}",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
+    if state == "cover_photo":
+        if not bid:
+            await update.message.reply_text(
+                "⚠️ No book was selected. Please open a book first and try setting the cover again."
+            )
+            return
+        context.user_data.clear()
+        context.user_data["active_book_id"] = bid
+        os.makedirs(COVERS_DIR, exist_ok=True)
+        save_path = os.path.join(COVERS_DIR, f"{bid}.jpg")
+        with open(save_path, "wb") as f:
+            f.write(img_bytes)
+        book = get_book_by_id(bid)
+        await update.message.reply_text(
+            f"🖼 Saved custom cover photo for **{book['title']}**.",
+            reply_markup=book_detail_keyboard(book),
+            parse_mode="Markdown",
+        )
+        return
+
+    if state == "ocr_photo":
+        if not bid:
+            await update.message.reply_text(
+                "⚠️ No book was selected for this quote. Please open a book first and try scanning the quote again."
+            )
+            return
+        context.user_data.clear()
+        context.user_data["active_book_id"] = bid
+        msg = await update.message.reply_text("🔍 Extracting quote and page number from photo...")
+        try:
+            ocr = ocr_book_photo(img_bytes)
+        except Exception as e:
+            await msg.edit_text(f"⚠️ Could not extract quote from photo: `{e}`", parse_mode="Markdown")
+            return
+
+        extracted_text = ocr["text"]
+        detected_page = ocr["page"]
+
+        db = load_db()
+        target = None
+        prev_page = 0
+        for b in db["books"]:
+            if b["id"] == bid:
+                prev_page = b.get("current_page") or 0
+                b.setdefault("notes", []).append({
+                    "page": detected_page or prev_page,
+                    "type": "quote",
+                    "text": extracted_text,
+                })
+                target = b
+        save_db(db)
+
+        buttons = []
+        page_note = ""
+        if detected_page and target and target["status"] == "reading" and detected_page > prev_page:
+            page_note = f"\n🔖 Detected **page {detected_page}** (you were on p. {prev_page})"
+            buttons.append([
+                InlineKeyboardButton(
+                    f"⏭ Jump Bookmark to p. {detected_page}",
+                    callback_data=f"jump_page:{bid}:{detected_page}",
+                )
+            ])
+        elif detected_page:
+            page_note = f"\n🔖 Detected **page {detected_page}**"
+
+        if target:
+            for row in book_detail_keyboard(target).inline_keyboard:
+                buttons.append(row)
+
+        await msg.edit_text(
+            f"💬 **Saved Quote from Photo:**\n{extracted_text}{page_note}",
+            reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+            parse_mode="Markdown",
+        )
+        return
+
+    await update.message.reply_text(
+        "📷 Send a photo after choosing an action from the menu (like **Photo → Text (EN/FA)**, **Scan Shelf**, **Set Cover**, or **Scan Quote**)."
+    )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data.get("awaiting")
+    text = update.message.text.strip()
+
+    if state == "new_book_title":
+        title_input = text.strip()
+        split_match = re.match(r"^(.*?)\s+(?:[-–—|]|\bby\b)\s+(.+)$", title_input, flags=re.IGNORECASE)
+        if split_match:
+            parsed_title = split_match.group(1).strip()
+            parsed_author = split_match.group(2).strip()
+            context.user_data["pending_title"] = parsed_title
+            context.user_data["pending_author"] = parsed_author
+            context.user_data["awaiting"] = "confirm_book_choice"
+            candidates = search_book_candidates(f"{parsed_title} {parsed_author}", max_results=5)
+            context.user_data["pending_candidates"] = candidates
+        else:
+            context.user_data["pending_title"] = title_input
+            context.user_data["awaiting"] = "new_book_author"
+            await update.message.reply_text(
+                f"✍️ Title: **{title_input}**\nNow send the **Author's name** (or send `-` if unknown):",
+                parse_mode="Markdown",
+            )
+            return
+
+        kb_rows = []
+        for idx, c in enumerate(candidates):
+            pages_tag = f" · {c['page_count']}p" if c.get("page_count") else ""
+            btn_label = f"{c['title'][:30]} — {c['authors'][:22]}{pages_tag}"
+            kb_rows.append([InlineKeyboardButton(btn_label, callback_data=f"pick_cand:{idx}")])
+
+        kb_rows.append([
+            InlineKeyboardButton("✍️ Edit Title & Author", callback_data="retry_with_author"),
+            InlineKeyboardButton("📌 Use My Title & Author", callback_data="pick_cand:exact"),
+        ])
+        kb_rows.append([InlineKeyboardButton("❌ Cancel", callback_data="main_menu")])
+
+        header_text = (
+            "🤔 **Do you mean one of these?**"
+            if candidates
+            else f"⚠️ No catalog match found for **{parsed_title}** (*{parsed_author}*)."
+        )
+        await update.message.reply_text(
+            header_text,
+            reply_markup=InlineKeyboardMarkup(kb_rows),
+            parse_mode="Markdown",
+        )
+
+    elif state == "new_book_author":
+        raw_title = context.user_data.get("pending_title", "Untitled").strip()
+        raw_author = "" if text.strip() in ("-", "unknown", "?") else text.strip()
+        context.user_data["pending_author"] = raw_author
+        context.user_data["awaiting"] = "confirm_book_choice"
+
+        msg = await update.message.reply_text("🔍 Searching matching books...")
+        query = f"{raw_title} {raw_author}".strip()
+        candidates = search_book_candidates(query, max_results=5)
+        context.user_data["pending_candidates"] = candidates
+
+        kb_rows = []
+        for idx, c in enumerate(candidates):
+            pages_tag = f" · {c['page_count']}p" if c.get("page_count") else ""
+            btn_label = f"{c['title'][:30]} — {c['authors'][:22]}{pages_tag}"
+            kb_rows.append([InlineKeyboardButton(btn_label, callback_data=f"pick_cand:{idx}")])
+
+        kb_rows.append([
+            InlineKeyboardButton("✍️ Edit Title & Author", callback_data="retry_with_author"),
+            InlineKeyboardButton("📌 Use My Title & Author", callback_data="pick_cand:exact"),
+        ])
+        kb_rows.append([InlineKeyboardButton("❌ Cancel", callback_data="main_menu")])
+
+        header_text = (
+            "🤔 **Do you mean one of these?**"
+            if candidates
+            else f"⚠️ No catalog match found for **{raw_title}** (*{raw_author or 'Unknown Author'}*)."
+        )
+        await msg.edit_text(
+            header_text,
+            reply_markup=InlineKeyboardMarkup(kb_rows),
+            parse_mode="Markdown",
+        )
+
+    elif state == "update_page":
+        bid = context.user_data.get("target_book_id") or context.user_data.get("active_book_id")
+        if not text.isdigit():
+            await update.message.reply_text("⚠️ Send a valid page number (e.g., `120`).", parse_mode="Markdown")
+            return
+        page_num = int(text)
+        context.user_data.clear()
+        context.user_data["active_book_id"] = bid
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["current_page"] = page_num
+                target = b
+        save_db(db)
+        if target:
+            await update.message.reply_text(
+                f"🔖 Bookmark saved at **page {page_num}** for **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif state == "bulk_text_list":
+        target_status = context.user_data.get("target_status", "read")
+        context.user_data.clear()
+        raw_lines = [ln.strip(" •-*0123456789.)\t ") for ln in text.splitlines() if ln.strip()]
+        if not raw_lines:
+            await update.message.reply_text("⚠️ No lines detected.")
+            return
+
+        msg = await update.message.reply_text(f"⏳ Importing {len(raw_lines)} books (matching titles & covers)...")
+        db = load_db()
+        existing_titles = {b["title"].strip().lower() for b in db["books"]}
+        next_id = max([b["id"] for b in db["books"]], default=0) + 1
+        imported = 0
+
+        for line in raw_lines:
+            parts = [p.strip() for p in re.split(r"\s*[-–—|]\s*", line) if p.strip()]
+            rating_val = None
+            if len(parts) >= 2 and parts[-1].isdigit() and 1 <= int(parts[-1]) <= 5:
+                rating_val = int(parts.pop())
+
+            title_part = parts[0]
+            author_part = parts[1] if len(parts) >= 2 else ""
+            search_q = f"{title_part} {author_part}".strip()
+
+            cands = search_book_candidates(search_q, max_results=1)
+            meta = cands[0] if cands else {
+                "title": title_part,
+                "authors": author_part or "Unknown Author",
+                "page_count": 0,
+                "description": "",
+                "cover_url": "",
+                "language": detect_language(title_part),
+            }
+            if meta["title"].strip().lower() in existing_titles:
+                continue
+            existing_titles.add(meta["title"].strip().lower())
+
+            db["books"].append({
+                "id": next_id,
+                "title": meta["title"],
+                "authors": meta["authors"],
+                "status": target_status,
+                "language": meta["language"],
+                "page_count": meta["page_count"],
+                "current_page": 0,
+                "rating": rating_val,
+                "cover_url": meta["cover_url"],
+                "summary": meta["description"],
+                "last_recap": "",
+                "last_checkpoint": "",
+                "checkpoints": [],
+                "notes": [],
+            })
+            next_id += 1
+            imported += 1
+
+        save_db(db)
+        await msg.edit_text(
+            f"✅ Imported **{imported}** new books into **{target_status.upper()}** (duplicates skipped automatically).",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="Markdown",
+        )
+
+    elif state == "checkpoint_input":
+        bid = context.user_data.get("target_book_id") or context.user_data.get("active_book_id")
+        context.user_data.clear()
+        context.user_data["active_book_id"] = bid
+        m = re.match(r"^\s*(\d+)\s*[-–—:|]\s*(.+)$", text)
+        if m:
+            cp_page = int(m.group(1))
+            cp_label = m.group(2).strip()
+        elif text.isdigit():
+            cp_page = int(text)
+            cp_label = f"Page {cp_page} checkpoint"
+        else:
+            await update.message.reply_text(
+                "⚠️ Use format `142 - Chapter 5 ended` or just a page number.",
+                parse_mode="Markdown",
+            )
+            return
+
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["current_page"] = cp_page
+                b["last_checkpoint"] = cp_label
+                b.setdefault("checkpoints", []).append({
+                    "page": cp_page,
+                    "label": cp_label,
+                    "saved_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                target = b
+        save_db(db)
+        if target:
+            await update.message.reply_text(
+                f"📍 Saved checkpoint at **p. {cp_page}** (*{cp_label}*) for **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif state == "note_text":
+        bid = context.user_data.get("target_book_id") or context.user_data.get("active_book_id")
+        context.user_data.clear()
+        context.user_data["active_book_id"] = bid
+        page_val = None
+        clean_note = text
+        m = re.match(r"^(?:p\.?|page\s*)(\d+)\s*[:\-]\s*(.+)$", text, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            page_val = int(m.group(1))
+            clean_note = m.group(2).strip()
+
+        db = load_db()
+        target = None
+        for b in db["books"]:
+            if b["id"] == bid:
+                page_val = page_val or b.get("current_page")
+                b.setdefault("notes", []).append({
+                    "page": page_val,
+                    "type": "note",
+                    "text": clean_note,
+                })
+                target = b
+        save_db(db)
+        if target:
+            await update.message.reply_text(
+                f"📝 Saved note on **{target['title']}**.",
+                reply_markup=book_detail_keyboard(target),
+                parse_mode="Markdown",
+            )
+
+    elif state == "theme_search":
+        context.user_data.clear()
+        db = load_db()
+        if not db["books"]:
+            await update.message.reply_text("Your library is empty.", reply_markup=main_menu_keyboard())
+            return
+        msg = await update.message.reply_text("🔎 Searching across your summaries, ratings, and notes...")
+        try:
+            answer = cross_book_theme_search(db["books"], text)
+            await msg.edit_text(answer[:4000], reply_markup=main_menu_keyboard(), parse_mode="Markdown")
+        except Exception as e:
+            await msg.edit_text(
+                f"⚠️ Search hit an error (`{e}`). Please try again.",
+                reply_markup=main_menu_keyboard(),
+                parse_mode="Markdown",
+            )
+
+    else:
+        await update.message.reply_text("Use the menu buttons below:", reply_markup=main_menu_keyboard())
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    print(f"Unhandled bot error: {context.error}")
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                "⚠️ Something went wrong processing that action. Please try again.",
+                reply_markup=main_menu_keyboard(),
+            )
+        except Exception:
+            pass
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data.get("awaiting")
+    default_status = context.user_data.get("target_status", "read")
+    if state != "bulk_excel_file":
+        await update.message.reply_text(
+            "Tap **📥 Bulk Import → Excel** first, then send your `.xlsx` file.",
+            parse_mode="Markdown",
+        )
+        return
+
+    doc = update.message.document
+    filename = (doc.file_name or "").lower()
+    if not filename.endswith(".xlsx"):
+        await update.message.reply_text("⚠️ Please send a valid **`.xlsx`** Excel file.", parse_mode="Markdown")
+        return
+
+    tg_file = await doc.get_file()
+    file_bytes = bytes(await tg_file.download_as_bytearray())
+    context.user_data.clear()
+
+    msg = await update.message.reply_text("📊 Importing Excel spreadsheet...")
+    try:
+        entries = parse_excel_books(file_bytes, default_status=default_status)
+    except Exception as e:
+        await msg.edit_text(f"⚠️ Could not read Excel file: `{e}`", parse_mode="Markdown")
+        return
+
+    if not entries:
+        await msg.edit_text("⚠️ No book titles found in that Excel file.")
+        return
+
+    db = load_db()
+    existing_titles = {b["title"].strip().lower() for b in db["books"]}
+    next_id = max([b["id"] for b in db["books"]], default=0) + 1
+    imported = 0
+    skipped = 0
+
+    for item in entries:
+        final_title = item["title"].strip()
+        key = final_title.lower()
+        if key in existing_titles:
+            skipped += 1
+            continue
+        existing_titles.add(key)
+
+        final_author = item["author"].strip() if item.get("author") else "Unknown Author"
+        pages = item.get("page_count") or 0
+
+        db["books"].append({
+            "id": next_id,
+            "title": final_title,
+            "authors": final_author,
+            "status": item["status"],
+            "language": item["language"],
+            "page_count": pages,
+            "current_page": 0,
+            "rating": item["rating"],
+            "cover_url": "",
+            "summary": "",
+            "last_recap": "",
+            "last_checkpoint": "",
+            "checkpoints": [],
+            "notes": item["notes"],
+        })
+        next_id += 1
+        imported += 1
+
+    save_db(db)
+    await msg.edit_text(
+        f"✅ Imported **{imported}** books from Excel ({skipped} duplicates skipped).",
+        reply_markup=main_menu_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+def main():
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("room", room_command))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_error_handler(error_handler)
+
+    print("Book Bot is running...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
