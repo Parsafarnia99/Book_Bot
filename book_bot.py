@@ -1229,12 +1229,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or context.user_data.get("active_book_id")
         or context.user_data.get("selected_book_id")
     )
-    
-    if not bid:
-        await status_msg.edit_text(
-            "⚠️ No book was selected for this quote. Please open a book first and try scanning the quote again."
-        )
-        return
+
     if state == "ocr_photo_to_text":
         context.user_data.clear()
         photo = update.message.photo[-1]
@@ -1268,8 +1263,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    
-    elif state == "bulk_shelf_photo":
+    photo_obj = update.message.photo[-1]
+    tg_file = await photo_obj.get_file()
+    img_bytes = bytes(await tg_file.download_as_bytearray())
+
+    if state == "bulk_shelf_photo":
+        target_status = context.user_data.get("target_status") or context.user_data.get("shelf_status") or "reading"
+        context.user_data.clear()
         msg = await update.message.reply_text("🔍 Scanning bookshelf spines with Gemini Vision...")
         try:
             detected = extract_books_from_shelf_photo(img_bytes)
@@ -1327,13 +1327,16 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=main_menu_keyboard(),
             parse_mode="Markdown",
         )
-
-    photo_obj = update.message.photo[-1]
-    tg_file = await photo_obj.get_file()
-    img_bytes = bytes(await tg_file.download_as_bytearray())
-    context.user_data.clear()
+        return
 
     if state == "cover_photo":
+        if not bid:
+            await update.message.reply_text(
+                "⚠️ No book was selected. Please open a book first and try setting the cover again."
+            )
+            return
+        context.user_data.clear()
+        os.makedirs(COVERS_DIR, exist_ok=True)
         save_path = os.path.join(COVERS_DIR, f"{bid}.jpg")
         with open(save_path, "wb") as f:
             f.write(img_bytes)
@@ -1343,10 +1346,22 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=book_detail_keyboard(book),
             parse_mode="Markdown",
         )
+        return
 
-    elif state == "ocr_photo":
+    if state == "ocr_photo":
+        if not bid:
+            await update.message.reply_text(
+                "⚠️ No book was selected for this quote. Please open a book first and try scanning the quote again."
+            )
+            return
+        context.user_data.clear()
         msg = await update.message.reply_text("🔍 Extracting quote and page number from photo...")
-        ocr = ocr_book_photo(img_bytes)
+        try:
+            ocr = ocr_book_photo(img_bytes)
+        except Exception as e:
+            await msg.edit_text(f"⚠️ Could not extract quote from photo: `{e}`", parse_mode="Markdown")
+            return
+
         extracted_text = ocr["text"]
         detected_page = ocr["page"]
 
@@ -1377,15 +1392,20 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif detected_page:
             page_note = f"\n🔖 Detected **page {detected_page}**"
 
-        for row in book_detail_keyboard(target).inline_keyboard:
-            buttons.append(row)
+        if target:
+            for row in book_detail_keyboard(target).inline_keyboard:
+                buttons.append(row)
 
         await msg.edit_text(
             f"💬 **Saved Quote from Photo:**\n{extracted_text}{page_note}",
-            reply_markup=InlineKeyboardMarkup(buttons),
+            reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
             parse_mode="Markdown",
         )
+        return
 
+    await update.message.reply_text(
+        "📷 Send a photo after choosing an action from the menu (like **Photo → Text (EN/FA)**, **Scan Shelf**, **Set Cover**, or **Scan Quote**)."
+    )
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("awaiting")
