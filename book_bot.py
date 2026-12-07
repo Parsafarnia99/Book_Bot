@@ -862,7 +862,7 @@ def _normalize_language(val: str, title: str) -> str:
 
 
 def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[dict]:
-    """Reads rows from an .xlsx workbook into normalized book entries."""
+    """Reads book sheets and optional 'Quotes & Notes' sheet from an .xlsx workbook."""
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     ws = wb.active
     rows = list(ws.iter_rows(values_only=True))
@@ -872,17 +872,20 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
     raw_headers = [str(h or "").strip().lower() for h in rows[0]]
     col_map = {}
 
+    id_aliases = {"id", "book id", "شناسه"}
     title_aliases = {"title", "book", "book title", "name", "عنوان", "نام کتاب"}
     author_aliases = {"author", "authors", "writer", "نویسنده", "نویسندگان"}
     status_aliases = {"status", "shelf", "state", "وضعیت"}
     rating_aliases = {"rating", "stars", "score", "امتیاز"}
     pages_aliases = {"pages", "page_count", "page count", "length", "تعداد صفحات", "صفحات"}
     lang_aliases = {"language", "lang", "زبان"}
-    notes_aliases = {"notes", "note", "quote", "quotes", "یادداشت"}
+    notes_aliases = {"notes", "note", "quote", "quotes", "full quote / note", "یادداشت"}
     summary_aliases = {"summary", "synopsis", "description", "خلاصه"}
 
     for idx, h in enumerate(raw_headers):
-        if h in title_aliases:
+        if h in id_aliases and "id" not in col_map:
+            col_map["id"] = idx
+        elif h in title_aliases:
             col_map["title"] = idx
         elif h in author_aliases:
             col_map["author"] = idx
@@ -906,12 +909,22 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
         start_row = 1
 
     parsed = []
+    by_title = {}
+    by_id = {}
+
     for row in rows[start_row:]:
         if not row or col_map["title"] >= len(row):
             continue
         title = str(row[col_map["title"]] or "").strip()
         if not title:
             continue
+
+        exp_id = None
+        if "id" in col_map and col_map["id"] < len(row) and row[col_map["id"]] is not None:
+            try:
+                exp_id = int(float(str(row[col_map["id"]]).strip()))
+            except ValueError:
+                exp_id = None
 
         author = str(row[col_map["author"]] or "").strip() if "author" in col_map and col_map["author"] < len(row) else ""
         row_status = str(row[col_map["status"]] or "").strip() if "status" in col_map and col_map["status"] < len(row) else ""
@@ -937,11 +950,12 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
         lang = _normalize_language(raw_lang, title)
 
         raw_note = str(row[col_map["notes"]] or "").strip() if "notes" in col_map and col_map["notes"] < len(row) else ""
-        notes = [{"page": None, "type": "note", "text": raw_note}] if raw_note else []
+        notes = [{"page": None, "type": "quote", "text": raw_note}] if raw_note else []
 
         raw_summary = str(row[col_map["summary"]] or "").strip() if "summary" in col_map and col_map["summary"] < len(row) else ""
 
-        parsed.append({
+        entry = {
+            "exported_id": exp_id,
             "title": title,
             "author": author,
             "status": status,
@@ -950,7 +964,61 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
             "language": lang,
             "notes": notes,
             "summary": raw_summary,
-        })
+        }
+        parsed.append(entry)
+        by_title[title.lower()] = entry
+        if exp_id is not None:
+            by_id[exp_id] = entry
+
+    # Also import quotes/notes from "Quotes & Notes" sheet if present
+    for sheet_name in wb.sheetnames:
+        if sheet_name.strip().lower() == "quotes & notes":
+            q_ws = wb[sheet_name]
+            q_rows = list(q_ws.iter_rows(values_only=True))
+            if len(q_rows) > 1:
+                q_headers = [str(h or "").strip().lower() for h in q_rows[0]]
+                q_map = {h: i for i, h in enumerate(q_headers) if h}
+                id_i = q_map.get("book id", q_map.get("id"))
+                title_i = q_map.get("book title", q_map.get("title"))
+                type_i = q_map.get("type")
+                page_i = q_map.get("page")
+                text_i = q_map.get("full quote / note", q_map.get("quote", q_map.get("notes", q_map.get("note"))))
+
+                for r in q_rows[1:]:
+                    if not r or text_i is None or text_i >= len(r):
+                        continue
+                    q_text = str(r[text_i] or "").strip()
+                    if not q_text:
+                        continue
+
+                    target_entry = None
+                    if id_i is not None and id_i < len(r) and r[id_i] is not None:
+                        try:
+                            qid = int(float(str(r[id_i]).strip()))
+                            target_entry = by_id.get(qid)
+                        except ValueError:
+                            pass
+                    if not target_entry and title_i is not None and title_i < len(r) and r[title_i]:
+                        target_entry = by_title.get(str(r[title_i]).strip().lower())
+
+                    if target_entry is not None:
+                        q_type = str(r[type_i] or "quote").strip().lower() if type_i is not None and type_i < len(r) else "quote"
+                        if q_type not in ("quote", "note"):
+                            q_type = "quote"
+                        q_page = None
+                        if page_i is not None and page_i < len(r) and r[page_i] is not None and str(r[page_i]).strip() != "":
+                            try:
+                                q_page = int(float(str(r[page_i]).strip()))
+                            except ValueError:
+                                q_page = None
+
+                        existing_texts = {n.get("text", "").strip() for n in target_entry["notes"]}
+                        if q_text not in existing_texts:
+                            target_entry["notes"].append({
+                                "page": q_page,
+                                "type": q_type,
+                                "text": q_text,
+                            })
 
     return parsed
 
@@ -2245,16 +2313,21 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         final_author = item["author"].strip() if item.get("author") else "Unknown Author"
         pages = item.get("page_count") or 0
 
+        query_str = f"{final_title} {final_author if final_author != 'Unknown Author' else ''}".strip()
+        cands = search_book_candidates(query_str, max_results=1)
+        auto_cover = cands[0].get("cover_url", "") if cands else ""
+        auto_pages = pages or (cands[0].get("page_count", 0) if cands else 0)
+
         db["books"].append({
             "id": next_id,
             "title": final_title,
             "authors": final_author,
             "status": item["status"],
             "language": item["language"],
-            "page_count": pages,
+            "page_count": auto_pages,
             "current_page": 0,
             "rating": item["rating"],
-            "cover_url": "",
+            "cover_url": auto_cover,
             "summary": item.get("summary", ""),
             "last_recap": "",
             "last_checkpoint": "",
