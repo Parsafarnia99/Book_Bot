@@ -2,9 +2,11 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import time
+import zipfile
 from datetime import datetime
 
 import openpyxl
@@ -84,7 +86,92 @@ def ensure_room_server_running() -> tuple[bool, str]:
     return False, "server did not respond in time"
 
 
-# ---------------- DATA & BACKUP MANAGEMENT ----------------
+# ---------------- COVER & BACKUP MANAGEMENT ----------------
+def get_cover_path(book_id: int) -> str:
+    return os.path.join(COVERS_DIR, f"{book_id}.jpg")
+
+
+def download_and_save_cover(book_id: int, cover_url: str, overwrite: bool = False) -> str:
+    """Downloads a cover image to COVERS_DIR/<book_id>.jpg and returns its path or ''."""
+    url = (cover_url or "").strip()
+    if not book_id or not url:
+        return ""
+    os.makedirs(COVERS_DIR, exist_ok=True)
+    out_path = get_cover_path(book_id)
+    if os.path.exists(out_path) and os.path.getsize(out_path) >= 500 and not overwrite:
+        return out_path
+
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=15)
+        resp.raise_for_status()
+        if len(resp.content) < 500:
+            return ""
+        with open(out_path, "wb") as f:
+            f.write(resp.content)
+        return out_path
+    except Exception as e:
+        print(f"Cover download error for book {book_id}: {e}")
+        return ""
+
+
+def sync_all_book_covers(books: list[dict]) -> int:
+    """Ensures covers are saved in order by book ID for all books with a cover_url."""
+    saved_count = 0
+    for b in sorted(books, key=lambda x: x.get("id", 0)):
+        bid = b.get("id")
+        c_url = (b.get("cover_url") or "").strip()
+        if bid and c_url:
+            path = download_and_save_cover(bid, c_url, overwrite=False)
+            if path:
+                saved_count += 1
+    return saved_count
+
+
+def mirror_to_base_dir_if_needed(data: dict):
+    """Keeps BASE_DIR/books_library.json and BASE_DIR/covers synced when DATA_DIR differs."""
+    if os.path.abspath(DATA_DIR) == os.path.abspath(BASE_DIR):
+        return
+    try:
+        local_db = os.path.join(BASE_DIR, "books_library.json")
+        with open(local_db, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+
+        local_covers = os.path.join(BASE_DIR, "covers")
+        os.makedirs(local_covers, exist_ok=True)
+        for b in data.get("books", []):
+            bid = b.get("id")
+            src_cov = get_cover_path(bid)
+            if bid and os.path.exists(src_cov):
+                shutil.copy2(src_cov, os.path.join(local_covers, f"{bid}.jpg"))
+    except Exception as e:
+        print(f"Mirror sync warning: {e}")
+
+
+def create_zip_backup_bytes(data: dict) -> io.BytesIO:
+    """Builds a ZIP containing books_library.json, covers/, and quote_photos/."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "books_library.json",
+            json.dumps(data, indent=4, ensure_ascii=False).encode("utf-8"),
+        )
+        for b in sorted(data.get("books", []), key=lambda x: x.get("id", 0)):
+            bid = b.get("id")
+            cov_path = get_cover_path(bid)
+            if bid and os.path.exists(cov_path):
+                zf.write(cov_path, arcname=f"covers/{bid}.jpg")
+
+        if os.path.isdir(QUOTE_PHOTOS_DIR):
+            for fname in sorted(os.listdir(QUOTE_PHOTOS_DIR)):
+                fpath = os.path.join(QUOTE_PHOTOS_DIR, fname)
+                if os.path.isfile(fpath):
+                    zf.write(fpath, arcname=f"quote_photos/{fname}")
+
+    buf.seek(0)
+    buf.name = f"books_backup_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.zip"
+    return buf
+
+
 def load_db():
     if not os.path.exists(DB_FILE):
         return {"books": []}
@@ -92,24 +179,30 @@ def load_db():
         return json.load(f)
 
 
-def save_db(data):
+def save_db(data, create_backup: bool = True):
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    backup_path = os.path.join(BACKUP_DIR, f"books_library_{stamp}.json")
-    with open(backup_path, "w", encoding="utf-8") as bf:
-        json.dump(data, bf, indent=4, ensure_ascii=False)
+    mirror_to_base_dir_if_needed(data)
 
-    backups = sorted(
-        [f for f in os.listdir(BACKUP_DIR) if f.endswith(".json")],
-        reverse=True,
-    )
-    for old_file in backups[MAX_BACKUPS:]:
-        try:
-            os.remove(os.path.join(BACKUP_DIR, old_file))
-        except OSError:
-            pass
+    if create_backup:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        zip_path = os.path.join(BACKUP_DIR, f"books_backup_{stamp}.zip")
+        zip_bytes = create_zip_backup_bytes(data)
+        with open(zip_path, "wb") as zf_out:
+            zf_out.write(zip_bytes.getvalue())
+
+        backups = sorted(
+            [f for f in os.listdir(BACKUP_DIR) if f.endswith(".zip") or f.endswith(".json")],
+            reverse=True,
+        )
+        for old_file in backups[MAX_BACKUPS:]:
+            try:
+                os.remove(os.path.join(BACKUP_DIR, old_file))
+            except OSError:
+                pass
 
 
 def get_book_by_id(book_id):
@@ -537,6 +630,109 @@ def build_library_excel_bytes() -> io.BytesIO:
     return output
 
 
+def import_zip_backup_bytes(zip_bytes: bytes, default_status: str = "read") -> dict:
+    """Imports books and matching cover/quote files from a ZIP backup."""
+    db = load_db()
+    existing_titles = {b["title"].strip().lower(): b for b in db["books"]}
+    next_id = max([b.get("id", 0) for b in db["books"]], default=0) + 1
+
+    imported_books = 0
+    matched_covers = 0
+    skipped_duplicates = 0
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = zf.namelist()
+        json_member = next((n for n in names if n.endswith("books_library.json")), None)
+        if not json_member:
+            raise ValueError("ZIP file does not contain books_library.json")
+
+        payload = json.loads(zf.read(json_member).decode("utf-8"))
+        incoming_books = payload.get("books", []) if isinstance(payload, dict) else []
+
+        cover_entries = {}
+        for n in names:
+            norm = n.replace("\\", "/")
+            m = re.search(r"(?:^|/)covers/(\d+)\.(?:jpg|jpeg|png|webp)$", norm, flags=re.IGNORECASE)
+            if m:
+                cover_entries[int(m.group(1))] = n
+
+        quote_entries = {}
+        for n in names:
+            norm = n.replace("\\", "/")
+            m = re.search(r"(?:^|/)quote_photos/([^/]+)$", norm)
+            if m:
+                quote_entries[m.group(1)] = n
+
+        for b in sorted(incoming_books, key=lambda x: x.get("id", 0)):
+            title = (b.get("title") or "").strip()
+            if not title:
+                continue
+            key = title.lower()
+            if key in existing_titles:
+                skipped_duplicates += 1
+                continue
+
+            old_id = b.get("id")
+            new_id = next_id
+            next_id += 1
+
+            restored_notes = []
+            for idx, n in enumerate(b.get("notes", [])):
+                note_copy = dict(n)
+                old_photo = note_copy.get("photo_path") or ""
+                base_photo_name = os.path.basename(old_photo)
+                if base_photo_name and base_photo_name in quote_entries:
+                    new_q_name = f"{new_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{idx + 1}_{base_photo_name}"
+                    new_q_path = os.path.join(QUOTE_PHOTOS_DIR, new_q_name)
+                    with open(new_q_path, "wb") as qf:
+                        qf.write(zf.read(quote_entries[base_photo_name]))
+                    note_copy["photo_path"] = new_q_path
+                else:
+                    note_copy.pop("photo_path", None)
+                restored_notes.append(note_copy)
+
+            new_book = {
+                "id": new_id,
+                "title": title,
+                "authors": b.get("authors") or "Unknown Author",
+                "status": b.get("status") if b.get("status") in ("read", "reading", "toread") else default_status,
+                "language": b.get("language") if b.get("language") in ("en", "fa") else detect_language(title),
+                "page_count": b.get("page_count", 0) or 0,
+                "current_page": b.get("current_page", 0) or 0,
+                "rating": b.get("rating"),
+                "cover_url": b.get("cover_url", ""),
+                "summary": b.get("summary", ""),
+                "last_recap": b.get("last_recap", ""),
+                "last_checkpoint": b.get("last_checkpoint", ""),
+                "checkpoints": list(b.get("checkpoints", [])),
+                "notes": restored_notes,
+            }
+
+            cover_saved = False
+            if old_id is not None and int(old_id) in cover_entries:
+                cov_bytes = zf.read(cover_entries[int(old_id)])
+                if len(cov_bytes) >= 500:
+                    with open(get_cover_path(new_id), "wb") as cf:
+                        cf.write(cov_bytes)
+                    cover_saved = True
+                    matched_covers += 1
+
+            if not cover_saved and new_book["cover_url"]:
+                if download_and_save_cover(new_id, new_book["cover_url"], overwrite=True):
+                    matched_covers += 1
+
+            db["books"].append(new_book)
+            existing_titles[key] = new_book
+            imported_books += 1
+
+    save_db(db)
+    return {
+        "imported_books": imported_books,
+        "matched_covers": matched_covers,
+        "skipped_duplicates": skipped_duplicates,
+    }
+
+
 # ---------------- KEYBOARDS & CARDS ----------------
 def main_menu_keyboard():
     return InlineKeyboardMarkup([
@@ -550,8 +746,8 @@ def main_menu_keyboard():
             InlineKeyboardButton("📤 Export Excel", callback_data="export_excel"),
         ],
         [
+            InlineKeyboardButton("📦 Export Zip", callback_data="export_zip"),
             InlineKeyboardButton("🏛 3D Book Room", callback_data="open_room"),
-            InlineKeyboardButton("🗑 Clear Shelves", callback_data="clear_all_confirm"),
         ],
         [
             InlineKeyboardButton("🔎 Theme Search", callback_data="theme_search_prompt"),
@@ -561,7 +757,10 @@ def main_menu_keyboard():
             InlineKeyboardButton("➕ Add Book", callback_data="add_book_prompt"),
             InlineKeyboardButton("📥 Bulk Import", callback_data="bulk_import_menu"),
         ],
-        [InlineKeyboardButton("📷 Photo → Text (EN/FA)", callback_data="scan_photo_mode")],
+        [
+            InlineKeyboardButton("📷 Photo → Text (EN/FA)", callback_data="scan_photo_mode"),
+            InlineKeyboardButton("🗑 Clear Shelves", callback_data="clear_all_confirm"),
+        ],
     ])
 
 
@@ -608,7 +807,7 @@ def book_detail_keyboard(book):
         rows.append([
             InlineKeyboardButton("⭐ Rate", callback_data=f"rate_menu:{bid}"),
         ])
-    else:  # toread
+    else:
         rows.append([
             InlineKeyboardButton("📖 Start Reading", callback_data=f"move:{bid}:reading"),
             InlineKeyboardButton("✅ Mark Read", callback_data=f"move:{bid}:read"),
@@ -684,10 +883,10 @@ async def send_book_card(message_target, book: dict):
         header += "\n**Latest Quotes/Notes** *(tap 💬 Quotes below to read full text)*:\n" + "\n".join(notes_lines)
 
     kb = book_detail_keyboard(book)
-    local_cover = os.path.join(COVERS_DIR, f"{bid}.jpg")
+    local_cover = get_cover_path(bid)
 
     if len(header) <= 1000:
-        if os.path.exists(local_cover):
+        if os.path.exists(local_cover) and os.path.getsize(local_cover) >= 500:
             try:
                 with open(local_cover, "rb") as img_f:
                     await message_target.reply_photo(
@@ -697,6 +896,16 @@ async def send_book_card(message_target, book: dict):
             except Exception:
                 pass
         if book.get("cover_url"):
+            downloaded = download_and_save_cover(bid, book["cover_url"])
+            if downloaded and os.path.exists(downloaded):
+                try:
+                    with open(downloaded, "rb") as img_f:
+                        await message_target.reply_photo(
+                            photo=img_f, caption=header, reply_markup=kb, parse_mode="Markdown"
+                        )
+                    return
+                except Exception:
+                    pass
             try:
                 await message_target.reply_photo(
                     photo=book["cover_url"], caption=header, reply_markup=kb, parse_mode="Markdown"
@@ -709,7 +918,6 @@ async def send_book_card(message_target, book: dict):
 
 
 async def send_book_quotes_list(message_target, book: dict):
-    """Lists all quotes/notes for a book with individual buttons to open the full text or photo."""
     bid = book["id"]
     notes = book.get("notes", [])
     if not notes:
@@ -756,7 +964,6 @@ async def send_book_quotes_list(message_target, book: dict):
 
 
 async def send_full_quote_detail(message_target, book: dict, idx: int):
-    """Displays the complete quote/note text or saved quote photo."""
     bid = book["id"]
     notes = book.get("notes", [])
     if idx < 0 or idx >= len(notes):
@@ -807,9 +1014,10 @@ async def send_full_quote_detail(message_target, book: dict, idx: int):
 
 
 async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_TYPE, meta: dict, status: str):
-    """Saves the book immediately without waiting on external cover downloads or Gemini summaries."""
+    """Saves the book to books_library.json and caches its cover in COVERS_DIR/<id>.jpg."""
     db = load_db()
-    new_id = max([b["id"] for b in db["books"]], default=0) + 1
+    new_id = max([b.get("id", 0) for b in db["books"]], default=0) + 1
+    cover_url = (meta.get("cover_url") or "").strip()
     new_book = {
         "id": new_id,
         "title": meta["title"],
@@ -819,7 +1027,7 @@ async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_T
         "page_count": meta.get("page_count", 0),
         "current_page": 0,
         "rating": None,
-        "cover_url": meta.get("cover_url", ""),
+        "cover_url": cover_url,
         "summary": meta.get("description", ""),
         "last_recap": "",
         "last_checkpoint": "",
@@ -827,6 +1035,8 @@ async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_T
         "notes": [],
     }
     db["books"].append(new_book)
+    if cover_url:
+        download_and_save_cover(new_id, cover_url)
     save_db(db)
     set_selected_book(context, new_id)
 
@@ -970,7 +1180,6 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
         if exp_id is not None:
             by_id[exp_id] = entry
 
-    # Also import quotes/notes from "Quotes & Notes" sheet if present
     for sheet_name in wb.sheetnames:
         if sheet_name.strip().lower() == "quotes & notes":
             q_ws = wb[sheet_name]
@@ -1052,8 +1261,23 @@ async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def export_zip_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target = update.message or update.callback_query.message
+    db = load_db()
+    sync_all_book_covers(db.get("books", []))
+    zip_file = create_zip_backup_bytes(db)
+    await target.reply_document(
+        document=zip_file,
+        caption="📦 Exported full backup (.zip) with **books_library.json**, **covers/**, and **quote_photos/**.",
+        parse_mode="Markdown",
+    )
+
+
 async def room_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = update.message or update.callback_query.message
+    db = load_db()
+    sync_all_book_covers(db.get("books", []))
+    save_db(db, create_backup=False)
     ok, status_msg = ensure_room_server_running()
 
     if ok:
@@ -1088,6 +1312,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "export_excel":
         await export_command(update, context)
+
+    elif data == "export_zip":
+        await export_zip_command(update, context)
 
     elif data == "open_room":
         await room_command(update, context)
@@ -1159,6 +1386,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(
             f"📊 Send your **`.xlsx` Excel file** to import into **{status.upper()}**.\n"
             "Use a `Title` column (plus optional `Author`, `Status`, `Rating`, `Pages`, `Language`, `Notes`, `Summary`).",
+            parse_mode="Markdown",
+        )
+
+    elif data == "bulk_zip_import":
+        context.user_data["awaiting"] = "bulk_zip_file"
+        await query.message.reply_text(
+            "📦 Send your **`.zip` backup file** containing `books_library.json` and `covers/`.\n"
+            "Each imported book will be matched with its cover image automatically.",
             parse_mode="Markdown",
         )
 
@@ -1329,6 +1564,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for b in db["books"]:
             if b["id"] == bid:
                 b["cover_url"] = found_url
+                download_and_save_cover(bid, found_url, overwrite=True)
                 book = b
         save_db(db)
         await msg.delete()
@@ -1342,7 +1578,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
         ])
         await query.message.reply_text(
-            "⚠️ **Clear all shelves?**\nThis removes every book from Reading, Read, and To Read (a backup is still saved in `backups/`).",
+            "⚠️ **Clear all shelves?**\nThis removes every book from Reading, Read, and To Read (a ZIP backup is still saved in `backups/`).",
             reply_markup=kb,
             parse_mode="Markdown",
         )
@@ -1367,14 +1603,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ],
             [
                 InlineKeyboardButton("📷 Shelf Photo → Read", callback_data="bulk_photo:read"),
-                InlineKeyboardButton("📷 Shelf Photo → To Read", callback_data="bulk_photo:toread"),
+                InlineKeyboardButton("📦 Import Zip Backup", callback_data="bulk_zip_import"),
             ],
             [InlineKeyboardButton("🏠 Main Menu", callback_data="main_menu")],
         ])
         await query.message.reply_text(
-            "📥 **Bulk Import (100+ Books Fast)**\n\n"
-            "• **Paste List:** Send 10–50 titles at once (one per line, e.g. `1984 - George Orwell - 5`)\n"
-            "• **Shelf Photo:** Snap a photo of your physical bookshelf and I'll scan every spine automatically",
+            "📥 **Bulk Import**\n\n"
+            "• **Excel / Paste List / Shelf Photo:** Adds books and caches covers in `covers/`\n"
+            "• **Import Zip Backup:** Restores books and matches their saved cover images",
             reply_markup=kb,
             parse_mode="Markdown",
         )
@@ -1719,13 +1955,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for n in b.get("notes", []):
                     remove_quote_photo_file(n)
         db["books"] = [b for b in db["books"] if b["id"] != bid]
-        save_db(db)
-        local_cover = os.path.join(COVERS_DIR, f"{bid}.jpg")
+        local_cover = get_cover_path(bid)
         if os.path.exists(local_cover):
             try:
                 os.remove(local_cover)
             except OSError:
                 pass
+        save_db(db)
         await query.message.reply_text("🗑 Book removed.", reply_markup=main_menu_keyboard())
 
 
@@ -1837,7 +2073,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         db = load_db()
         existing_titles = {b["title"].strip().lower() for b in db["books"]}
-        next_id = max([b["id"] for b in db["books"]], default=0) + 1
+        next_id = max([b.get("id", 0) for b in db["books"]], default=0) + 1
         added_lines = []
 
         for item in detected:
@@ -1855,6 +2091,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 continue
             existing_titles.add(meta["title"].strip().lower())
 
+            cover_url = (meta.get("cover_url") or "").strip()
             db["books"].append({
                 "id": next_id,
                 "title": meta["title"],
@@ -1864,13 +2101,15 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "page_count": meta["page_count"],
                 "current_page": 0,
                 "rating": None,
-                "cover_url": meta["cover_url"],
+                "cover_url": cover_url,
                 "summary": meta["description"],
                 "last_recap": "",
                 "last_checkpoint": "",
                 "checkpoints": [],
                 "notes": [],
             })
+            if cover_url:
+                download_and_save_cover(next_id, cover_url)
             added_lines.append(f"• {meta['title']} — *{meta['authors']}*")
             next_id += 1
 
@@ -1892,9 +2131,14 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting", None)
         set_selected_book(context, bid)
         os.makedirs(COVERS_DIR, exist_ok=True)
-        save_path = os.path.join(COVERS_DIR, f"{bid}.jpg")
+        save_path = get_cover_path(bid)
         with open(save_path, "wb") as f:
             f.write(img_bytes)
+        db = load_db()
+        for b in db["books"]:
+            if b["id"] == bid:
+                b["cover_url"] = f"covers/{bid}.jpg"
+        save_db(db)
         book = get_book_by_id(bid)
         await update.message.reply_text(
             f"🖼 Saved custom cover photo for **{book['title']}**.",
@@ -2104,7 +2348,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = await update.message.reply_text(f"⏳ Importing {len(raw_lines)} books (matching titles & covers)...")
         db = load_db()
         existing_titles = {b["title"].strip().lower() for b in db["books"]}
-        next_id = max([b["id"] for b in db["books"]], default=0) + 1
+        next_id = max([b.get("id", 0) for b in db["books"]], default=0) + 1
         imported = 0
 
         for line in raw_lines:
@@ -2130,6 +2374,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 continue
             existing_titles.add(meta["title"].strip().lower())
 
+            cover_url = (meta.get("cover_url") or "").strip()
             db["books"].append({
                 "id": next_id,
                 "title": meta["title"],
@@ -2139,13 +2384,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "page_count": meta["page_count"],
                 "current_page": 0,
                 "rating": rating_val,
-                "cover_url": meta["cover_url"],
+                "cover_url": cover_url,
                 "summary": meta["description"],
                 "last_recap": "",
                 "last_checkpoint": "",
                 "checkpoints": [],
                 "notes": [],
             })
+            if cover_url:
+                download_and_save_cover(next_id, cover_url)
             next_id += 1
             imported += 1
 
@@ -2268,15 +2515,38 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("awaiting")
     default_status = context.user_data.get("target_status", "read")
+    doc = update.message.document
+    filename = (doc.file_name or "").lower()
+
+    if state == "bulk_zip_file" or filename.endswith(".zip"):
+        if not filename.endswith(".zip"):
+            await update.message.reply_text("⚠️ Please send a valid **`.zip`** backup file.", parse_mode="Markdown")
+            return
+        context.user_data.pop("awaiting", None)
+        tg_file = await doc.get_file()
+        zip_bytes = bytes(await tg_file.download_as_bytearray())
+        msg = await update.message.reply_text("📦 Importing ZIP backup and matching covers...")
+        try:
+            res = import_zip_backup_bytes(zip_bytes, default_status=default_status)
+            await msg.edit_text(
+                f"✅ **ZIP Import Complete**\n"
+                f"• **Books Added:** {res['imported_books']}\n"
+                f"• **Covers Matched:** {res['matched_covers']}\n"
+                f"• **Duplicates Skipped:** {res['skipped_duplicates']}",
+                reply_markup=main_menu_keyboard(),
+                parse_mode="Markdown",
+            )
+        except Exception as e:
+            await msg.edit_text(f"⚠️ Could not import ZIP backup: {e}", reply_markup=main_menu_keyboard())
+        return
+
     if state != "bulk_excel_file":
         await update.message.reply_text(
-            "Tap **📥 Bulk Import → Excel** first, then send your `.xlsx` file.",
+            "Tap **📥 Bulk Import** first, then send your **`.xlsx`** or **`.zip`** file.",
             parse_mode="Markdown",
         )
         return
 
-    doc = update.message.document
-    filename = (doc.file_name or "").lower()
     if not filename.endswith(".xlsx"):
         await update.message.reply_text("⚠️ Please send a valid **`.xlsx`** Excel file.", parse_mode="Markdown")
         return
@@ -2298,7 +2568,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     db = load_db()
     existing_titles = {b["title"].strip().lower() for b in db["books"]}
-    next_id = max([b["id"] for b in db["books"]], default=0) + 1
+    next_id = max([b.get("id", 0) for b in db["books"]], default=0) + 1
     imported = 0
     skipped = 0
 
@@ -2315,7 +2585,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         query_str = f"{final_title} {final_author if final_author != 'Unknown Author' else ''}".strip()
         cands = search_book_candidates(query_str, max_results=1)
-        auto_cover = cands[0].get("cover_url", "") if cands else ""
+        auto_cover = (cands[0].get("cover_url", "") if cands else "").strip()
         auto_pages = pages or (cands[0].get("page_count", 0) if cands else 0)
 
         db["books"].append({
@@ -2334,21 +2604,28 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "checkpoints": [],
             "notes": item["notes"],
         })
+        if auto_cover:
+            download_and_save_cover(next_id, auto_cover)
         next_id += 1
         imported += 1
 
     save_db(db)
     await msg.edit_text(
-        f"✅ Imported **{imported}** books from Excel ({skipped} duplicates skipped).",
+        f"✅ Imported **{imported}** books from Excel ({skipped} duplicates skipped), with covers saved to `covers/`.",
         reply_markup=main_menu_keyboard(),
         parse_mode="Markdown",
     )
 
 
 def main():
+    initial_db = load_db()
+    sync_all_book_covers(initial_db.get("books", []))
+    save_db(initial_db, create_backup=False)
+
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("export", export_command))
+    app.add_handler(CommandHandler("export_zip", export_zip_command))
     app.add_handler(CommandHandler("room", room_command))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
