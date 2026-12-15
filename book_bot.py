@@ -33,6 +33,9 @@ GEMINI_MODELS = [
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", BASE_DIR)
 DB_FILE = os.path.join(DATA_DIR, "books_library.json")
+GROWTH_JSON_FILE = os.environ.get(
+    "GROWTH_JSON_FILE", os.path.join(DATA_DIR, "personal_growth_books.json")
+)
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 COVERS_DIR = os.path.join(DATA_DIR, "covers")
 QUOTE_PHOTOS_DIR = os.path.join(DATA_DIR, "quote_photos")
@@ -42,6 +45,12 @@ ROOM_URL = f"http://localhost:{ROOM_PORT}/room.html"
 ITEMS_PER_PAGE = 20
 MAX_BACKUPS = 15
 HTTP_HEADERS = {"User-Agent": "PersonalBookBot/1.0 (local-library-tracker)"}
+
+STATUS_TO_GROWTH = {
+    "read": "Finished",
+    "reading": "Reading",
+    "toread": "Want To Read",
+}
 # =================================================
 
 os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -127,6 +136,47 @@ def sync_all_book_covers(books: list[dict]) -> int:
     return saved_count
 
 
+def build_personal_growth_payload(data: dict) -> dict:
+    """Builds the simplified JSON payload for the Personal Growth website."""
+    growth_books = []
+    for b in data.get("books", []):
+        title = (b.get("title") or "").strip()
+        if not title:
+            continue
+        raw_status = (b.get("status") or "").strip().lower()
+        growth_books.append({
+            "title": title,
+            "author": (b.get("authors") or "Unknown Author").strip(),
+            "status": STATUS_TO_GROWTH.get(raw_status, "Want To Read"),
+        })
+    return {"books": growth_books}
+
+
+def sync_personal_growth_json(data: dict):
+    """Writes personal_growth_books.json without modifying books_library.json."""
+    payload = build_personal_growth_payload(data)
+    os.makedirs(os.path.dirname(GROWTH_JSON_FILE), exist_ok=True)
+    with open(GROWTH_JSON_FILE, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+
+    base_growth = os.path.join(BASE_DIR, "personal_growth_books.json")
+    if os.path.abspath(GROWTH_JSON_FILE) != os.path.abspath(base_growth):
+        try:
+            with open(base_growth, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+        except OSError as e:
+            print(f"Growth JSON mirror warning: {e}")
+
+
+def build_growth_json_bytes(data: dict) -> io.BytesIO:
+    """Returns personal_growth_books.json as an in-memory file for Telegram download."""
+    payload = build_personal_growth_payload(data)
+    buf = io.BytesIO(json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8"))
+    buf.seek(0)
+    buf.name = "personal_growth_books.json"
+    return buf
+
+
 def mirror_to_base_dir_if_needed(data: dict):
     """Keeps BASE_DIR/books_library.json and BASE_DIR/covers synced when DATA_DIR differs."""
     if os.path.abspath(DATA_DIR) == os.path.abspath(BASE_DIR):
@@ -148,12 +198,17 @@ def mirror_to_base_dir_if_needed(data: dict):
 
 
 def create_zip_backup_bytes(data: dict) -> io.BytesIO:
-    """Builds a ZIP containing books_library.json, covers/, and quote_photos/."""
+    """Builds a ZIP containing books_library.json, personal_growth_books.json, covers/, and quote_photos/."""
     buf = io.BytesIO()
+    growth_payload = build_personal_growth_payload(data)
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "books_library.json",
             json.dumps(data, indent=4, ensure_ascii=False).encode("utf-8"),
+        )
+        zf.writestr(
+            "personal_growth_books.json",
+            json.dumps(growth_payload, indent=2, ensure_ascii=False).encode("utf-8"),
         )
         for b in sorted(data.get("books", []), key=lambda x: x.get("id", 0)):
             bid = b.get("id")
@@ -185,6 +240,7 @@ def save_db(data, create_backup: bool = True):
         json.dump(data, f, indent=4, ensure_ascii=False)
 
     mirror_to_base_dir_if_needed(data)
+    sync_personal_growth_json(data)
 
     if create_backup:
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -747,18 +803,21 @@ def main_menu_keyboard():
         ],
         [
             InlineKeyboardButton("📦 Export Zip", callback_data="export_zip"),
+            InlineKeyboardButton("🌱 Growth JSON", callback_data="export_growth"),
+        ],
+        [
             InlineKeyboardButton("🏛 3D Book Room", callback_data="open_room"),
-        ],
-        [
             InlineKeyboardButton("🔎 Theme Search", callback_data="theme_search_prompt"),
+        ],
+        [
             InlineKeyboardButton("🎯 Pick Next Book", callback_data="pick_next_menu"),
-        ],
-        [
             InlineKeyboardButton("➕ Add Book", callback_data="add_book_prompt"),
-            InlineKeyboardButton("📥 Bulk Import", callback_data="bulk_import_menu"),
         ],
         [
+            InlineKeyboardButton("📥 Bulk Import", callback_data="bulk_import_menu"),
             InlineKeyboardButton("📷 Photo → Text (EN/FA)", callback_data="scan_photo_mode"),
+        ],
+        [
             InlineKeyboardButton("🗑 Clear Shelves", callback_data="clear_all_confirm"),
         ],
     ])
@@ -1014,7 +1073,7 @@ async def send_full_quote_detail(message_target, book: dict, idx: int):
 
 
 async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_TYPE, meta: dict, status: str):
-    """Saves the book to books_library.json and caches its cover in COVERS_DIR/<id>.jpg."""
+    """Saves the book to books_library.json and syncs personal_growth_books.json."""
     db = load_db()
     new_id = max([b.get("id", 0) for b in db["books"]], default=0) + 1
     cover_url = (meta.get("cover_url") or "").strip()
@@ -1268,7 +1327,23 @@ async def export_zip_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     zip_file = create_zip_backup_bytes(db)
     await target.reply_document(
         document=zip_file,
-        caption="📦 Exported full backup (.zip) with **books_library.json**, **covers/**, and **quote_photos/**.",
+        caption="📦 Exported full backup (.zip) with **books_library.json**, **personal_growth_books.json**, **covers/**, and **quote_photos/**.",
+        parse_mode="Markdown",
+    )
+
+
+async def export_growth_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target = update.message or update.callback_query.message
+    db = load_db()
+    sync_personal_growth_json(db)
+    growth_file = build_growth_json_bytes(db)
+    count = len(db.get("books", []))
+    await target.reply_document(
+        document=growth_file,
+        caption=(
+            f"🌱 Exported **`personal_growth_books.json`** ({count} books) for your Personal Growth website.\n"
+            f"Your full archive (`books_library.json` with quotes, pages, and notes) remains unchanged."
+        ),
         parse_mode="Markdown",
     )
 
@@ -1315,6 +1390,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "export_zip":
         await export_zip_command(update, context)
+
+    elif data == "export_growth":
+        await export_growth_command(update, context)
 
     elif data == "open_room":
         await room_command(update, context)
@@ -2450,7 +2528,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         m = re.match(r"^(?:p\.?|page\s*)(\d+)\s*[:\-]\s*(.+)$", text, flags=re.IGNORECASE | re.DOTALL)
         if m:
             page_val = int(m.group(1))
-            clean_note = m.group(2).strip()
+            clean_note = (m.group(2) or "").strip()
 
         db = load_db()
         target = None
@@ -2626,6 +2704,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("export", export_command))
     app.add_handler(CommandHandler("export_zip", export_zip_command))
+    app.add_handler(CommandHandler("export_growth", export_growth_command))
     app.add_handler(CommandHandler("room", room_command))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
