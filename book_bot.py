@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -10,10 +11,10 @@ import zipfile
 from datetime import datetime
 
 import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
 import requests
 from google import genai
 from google.genai import types
+from openpyxl.styles import Alignment, Font, PatternFill
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -40,6 +41,13 @@ BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 COVERS_DIR = os.path.join(DATA_DIR, "covers")
 QUOTE_PHOTOS_DIR = os.path.join(DATA_DIR, "quote_photos")
 
+GITHUB_SYNC_TOKEN = os.environ.get("GITHUB_SYNC_TOKEN", "").strip()
+GITHUB_SYNC_REPO = os.environ.get("GITHUB_SYNC_REPO", "").strip()
+GITHUB_SYNC_BRANCH = os.environ.get("GITHUB_SYNC_BRANCH", "main").strip()
+GITHUB_BOOKS_SYNC_PATH = os.environ.get(
+    "GITHUB_BOOKS_SYNC_PATH", "personal_growth_books.json"
+).strip().lstrip("/")
+
 ROOM_PORT = 8000
 ROOM_URL = f"http://localhost:{ROOM_PORT}/room.html"
 ITEMS_PER_PAGE = 20
@@ -58,6 +66,62 @@ os.makedirs(COVERS_DIR, exist_ok=True)
 os.makedirs(QUOTE_PHOTOS_DIR, exist_ok=True)
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+# ---------------- GITHUB SYNC HELPER ----------------
+def push_json_to_github(
+    payload: dict,
+    file_path: str,
+    commit_msg: str,
+    token: str = GITHUB_SYNC_TOKEN,
+    repo: str = GITHUB_SYNC_REPO,
+    branch: str = GITHUB_SYNC_BRANCH,
+) -> bool:
+    """Publishes a JSON payload to GitHub via Contents API if changed."""
+    clean_path = (file_path or "").strip().lstrip("/")
+    if not (token and repo and clean_path):
+        return False
+
+    url = f"https://api.github.com/repos/{repo}/contents/{clean_path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "PersonalGrowthBotSync/1.0",
+    }
+
+    content_str = json.dumps(payload, indent=2, ensure_ascii=False)
+    b64_content = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
+
+    try:
+        get_resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=12)
+        sha = None
+        if get_resp.status_code == 200:
+            existing = get_resp.json()
+            sha = existing.get("sha")
+            existing_b64 = (existing.get("content") or "").replace("\n", "")
+            if existing_b64 == b64_content:
+                return True
+        elif get_resp.status_code not in (404,):
+            print(f"[GitHub Sync Warning] GET {clean_path}: {get_resp.status_code} {get_resp.text[:200]}")
+
+        body = {
+            "message": commit_msg,
+            "content": b64_content,
+            "branch": branch,
+        }
+        if sha:
+            body["sha"] = sha
+
+        put_resp = requests.put(url, headers=headers, json=body, timeout=15)
+        if put_resp.status_code in (200, 201):
+            print(f"[GitHub Sync OK] {repo}:{branch}/{clean_path}")
+            return True
+
+        print(f"[GitHub Sync Error] PUT {clean_path}: {put_resp.status_code} {put_resp.text[:200]}")
+        return False
+    except Exception as e:
+        print(f"[GitHub Sync Exception] {clean_path}: {e}")
+        return False
 
 
 # ---------------- ROOM SERVER HELPER ----------------
@@ -152,8 +216,8 @@ def build_personal_growth_payload(data: dict) -> dict:
     return {"books": growth_books}
 
 
-def sync_personal_growth_json(data: dict):
-    """Writes personal_growth_books.json without modifying books_library.json."""
+def sync_personal_growth_json(data: dict, push_remote: bool = True):
+    """Writes personal_growth_books.json and optionally pushes to GitHub."""
     payload = build_personal_growth_payload(data)
     os.makedirs(os.path.dirname(GROWTH_JSON_FILE), exist_ok=True)
     with open(GROWTH_JSON_FILE, "w", encoding="utf-8") as f:
@@ -166,6 +230,13 @@ def sync_personal_growth_json(data: dict):
                 json.dump(payload, f, indent=2, ensure_ascii=False)
         except OSError as e:
             print(f"Growth JSON mirror warning: {e}")
+
+    if push_remote:
+        push_json_to_github(
+            payload=payload,
+            file_path=GITHUB_BOOKS_SYNC_PATH,
+            commit_msg="sync: update personal_growth_books.json",
+        )
 
 
 def build_growth_json_bytes(data: dict) -> io.BytesIO:
@@ -234,13 +305,13 @@ def load_db():
         return json.load(f)
 
 
-def save_db(data, create_backup: bool = True):
+def save_db(data, create_backup: bool = True, push_remote: bool = True):
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
     mirror_to_base_dir_if_needed(data)
-    sync_personal_growth_json(data)
+    sync_personal_growth_json(data, push_remote=push_remote)
 
     if create_backup:
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -1335,7 +1406,7 @@ async def export_zip_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def export_growth_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = update.message or update.callback_query.message
     db = load_db()
-    sync_personal_growth_json(db)
+    sync_personal_growth_json(db, push_remote=True)
     growth_file = build_growth_json_bytes(db)
     count = len(db.get("books", []))
     await target.reply_document(
@@ -1352,7 +1423,7 @@ async def room_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = update.message or update.callback_query.message
     db = load_db()
     sync_all_book_covers(db.get("books", []))
-    save_db(db, create_backup=False)
+    save_db(db, create_backup=False, push_remote=False)
     ok, status_msg = ensure_room_server_running()
 
     if ok:
@@ -2698,7 +2769,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     initial_db = load_db()
     sync_all_book_covers(initial_db.get("books", []))
-    save_db(initial_db, create_backup=False)
+    save_db(initial_db, create_backup=False, push_remote=True)
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -2718,3 +2789,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+```[cite: 2]
+
+### Railway Variables to Double-Check
+* `GITHUB_SYNC_TOKEN` — Account 2 fine-grained PAT (`Contents: Read and write` on `ToDoList`)
+* `GITHUB_SYNC_REPO` — `<Account2Username>/ToDoList`
+* `GITHUB_SYNC_BRANCH` — `main`
+* `GITHUB_BOOKS_SYNC_PATH` — `personal_growth_books.json` (or `data/personal_growth_books.json` if your dashboard expects that path)
+
+<FollowUp label="Want me to paste your Benji bot code so I can wire push_json_to_github into it too?" query="Here is my Benji bot code — wire push_json_to_github into it as well."/>
