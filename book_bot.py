@@ -2789,12 +2789,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-```[cite: 2]
-
-### Railway Variables to Double-Check
-* `GITHUB_SYNC_TOKEN` — Account 2 fine-grained PAT (`Contents: Read and write` on `ToDoList`)
-* `GITHUB_SYNC_REPO` — `<Account2Username>/ToDoList`
-* `GITHUB_SYNC_BRANCH` — `main`
-* `GITHUB_BOOKS_SYNC_PATH` — `personal_growth_books.json` (or `data/personal_growth_books.json` if your dashboard expects that path)
-
-<FollowUp label="Want me to paste your Benji bot code so I can wire push_json_to_github into it too?" query="Here is my Benji bot code — wire push_json_to_github into it as well."/>
