@@ -1,11 +1,14 @@
+import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import zipfile
 from datetime import datetime
@@ -25,6 +28,12 @@ from telegram.ext import (
     filters,
 )
 
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
 # ================= CONFIGURATION =================
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "YOUR_GEMINI_API_KEY")
@@ -41,12 +50,11 @@ BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 COVERS_DIR = os.path.join(DATA_DIR, "covers")
 QUOTE_PHOTOS_DIR = os.path.join(DATA_DIR, "quote_photos")
 
-GITHUB_SYNC_TOKEN = os.environ.get("GITHUB_SYNC_TOKEN", "").strip()
-GITHUB_SYNC_REPO = os.environ.get("GITHUB_SYNC_REPO", "").strip()
-GITHUB_SYNC_BRANCH = os.environ.get("GITHUB_SYNC_BRANCH", "main").strip()
-GITHUB_BOOKS_SYNC_PATH = os.environ.get(
-    "GITHUB_BOOKS_SYNC_PATH", "personal_growth_books.json"
-).strip().lstrip("/")
+GITHUB_SYNC_BRANCH_DEFAULT = os.environ.get("GITHUB_SYNC_BRANCH", "main").strip() or "main"
+GITHUB_BOOKS_SYNC_PATH_DEFAULT = (
+    os.environ.get("GITHUB_BOOKS_SYNC_PATH", "personal_growth_books.json").strip().lstrip("/")
+    or "personal_growth_books.json"
+)
 
 ROOM_PORT = 8000
 ROOM_URL = f"http://localhost:{ROOM_PORT}/room.html"
@@ -66,62 +74,124 @@ os.makedirs(COVERS_DIR, exist_ok=True)
 os.makedirs(QUOTE_PHOTOS_DIR, exist_ok=True)
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
+_GITHUB_PUSH_LOCK = threading.Lock()
 
 
 # ---------------- GITHUB SYNC HELPER ----------------
+def get_github_books_sync_config() -> tuple[str, str, str, str]:
+    """Resolves GitHub sync config dynamically (supports dedicated books env vars)."""
+    token = (
+        os.environ.get("GITHUB_BOOKS_SYNC_TOKEN")
+        or os.environ.get("GITHUB_SYNC_TOKEN")
+        or os.environ.get("GITHUB_TOKEN")
+        or ""
+    ).strip()
+    repo = (
+        os.environ.get("GITHUB_BOOKS_SYNC_REPO")
+        or os.environ.get("GITHUB_SYNC_REPO")
+        or os.environ.get("GITHUB_REPO")
+        or ""
+    ).strip()
+    branch = (
+        os.environ.get("GITHUB_BOOKS_SYNC_BRANCH")
+        or os.environ.get("GITHUB_SYNC_BRANCH")
+        or GITHUB_SYNC_BRANCH_DEFAULT
+    ).strip() or "main"
+    path = (
+        os.environ.get("GITHUB_BOOKS_SYNC_PATH") or GITHUB_BOOKS_SYNC_PATH_DEFAULT
+    ).strip().lstrip("/") or "personal_growth_books.json"
+    return token, repo, branch, path
+
+
 def push_json_to_github(
     payload: dict,
-    file_path: str,
-    commit_msg: str,
-    token: str = GITHUB_SYNC_TOKEN,
-    repo: str = GITHUB_SYNC_REPO,
-    branch: str = GITHUB_SYNC_BRANCH,
-) -> bool:
-    """Publishes a JSON payload to GitHub via Contents API if changed."""
-    clean_path = (file_path or "").strip().lstrip("/")
-    if not (token and repo and clean_path):
-        return False
+    file_path: str | None = None,
+    commit_msg: str = "sync: update personal_growth_books.json",
+    token: str | None = None,
+    repo: str | None = None,
+    branch: str | None = None,
+) -> tuple[bool, str]:
+    """Publishes a JSON payload to GitHub via Contents API with 409 SHA retry."""
+    env_token, env_repo, env_branch, env_path = get_github_books_sync_config()
+    tok = (token if token is not None else env_token).strip()
+    rep = (repo if repo is not None else env_repo).strip()
+    br = (branch if branch is not None else env_branch).strip() or "main"
+    clean_path = ((file_path if file_path is not None else env_path) or "").strip().lstrip("/")
 
-    url = f"https://api.github.com/repos/{repo}/contents/{clean_path}"
+    if not tok:
+        return False, "Missing GITHUB_BOOKS_SYNC_TOKEN / GITHUB_SYNC_TOKEN"
+    if not rep:
+        return False, "Missing GITHUB_BOOKS_SYNC_REPO / GITHUB_SYNC_REPO"
+    if not clean_path:
+        return False, "Missing target file path"
+
+    url = f"https://api.github.com/repos/{rep}/contents/{clean_path}"
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {tok}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "PersonalGrowthBotSync/1.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "PersonalGrowthBotSync/1.1",
     }
 
     content_str = json.dumps(payload, indent=2, ensure_ascii=False)
     b64_content = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
 
+    with _GITHUB_PUSH_LOCK:
+        try:
+            for attempt in range(2):
+                sha = None
+                get_resp = requests.get(url, headers=headers, params={"ref": br}, timeout=12)
+                if get_resp.status_code == 200:
+                    existing = get_resp.json()
+                    sha = existing.get("sha")
+                    existing_b64 = (existing.get("content") or "").replace("\n", "")
+                    if existing_b64 == b64_content:
+                        logger.info("[GitHub Sync Unchanged] %s:%s/%s", rep, br, clean_path)
+                        return True, f"Already up to date on {rep}@{br}:{clean_path}"
+                elif get_resp.status_code != 404:
+                    msg = f"GET failed ({get_resp.status_code}): {get_resp.text[:200]}"
+                    logger.warning("[GitHub Sync] %s %s", clean_path, msg)
+                    return False, msg
+
+                body = {
+                    "message": commit_msg,
+                    "content": b64_content,
+                    "branch": br,
+                }
+                if sha:
+                    body["sha"] = sha
+
+                put_resp = requests.put(url, headers=headers, json=body, timeout=15)
+                if put_resp.status_code in (200, 201):
+                    logger.info("[GitHub Sync OK] %s:%s/%s", rep, br, clean_path)
+                    return True, f"Pushed to {rep}@{br}:{clean_path}"
+
+                if put_resp.status_code == 409 and attempt == 0:
+                    logger.warning("[GitHub Sync 409 Conflict] Retrying %s", clean_path)
+                    continue
+
+                msg = f"PUT failed ({put_resp.status_code}): {put_resp.text[:200]}"
+                logger.error("[GitHub Sync Error] %s %s", clean_path, msg)
+                return False, msg
+
+            return False, "Exhausted retries after 409 conflict"
+        except Exception as e:
+            logger.error("[GitHub Sync Exception] %s: %s", clean_path, e)
+            return False, str(e)
+
+
+def _schedule_github_push(payload: dict, commit_msg: str) -> None:
+    """Schedule a non-blocking GitHub push if an asyncio loop is running."""
+    _, _, _, path = get_github_books_sync_config()
+
+    def _worker() -> None:
+        push_json_to_github(payload=payload, file_path=path, commit_msg=commit_msg)
+
     try:
-        get_resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=12)
-        sha = None
-        if get_resp.status_code == 200:
-            existing = get_resp.json()
-            sha = existing.get("sha")
-            existing_b64 = (existing.get("content") or "").replace("\n", "")
-            if existing_b64 == b64_content:
-                return True
-        elif get_resp.status_code not in (404,):
-            print(f"[GitHub Sync Warning] GET {clean_path}: {get_resp.status_code} {get_resp.text[:200]}")
-
-        body = {
-            "message": commit_msg,
-            "content": b64_content,
-            "branch": branch,
-        }
-        if sha:
-            body["sha"] = sha
-
-        put_resp = requests.put(url, headers=headers, json=body, timeout=15)
-        if put_resp.status_code in (200, 201):
-            print(f"[GitHub Sync OK] {repo}:{branch}/{clean_path}")
-            return True
-
-        print(f"[GitHub Sync Error] PUT {clean_path}: {put_resp.status_code} {put_resp.text[:200]}")
-        return False
-    except Exception as e:
-        print(f"[GitHub Sync Exception] {clean_path}: {e}")
-        return False
+        loop = asyncio.get_running_loop()
+        loop.create_task(asyncio.to_thread(_worker))
+    except RuntimeError:
+        _worker()
 
 
 # ---------------- ROOM SERVER HELPER ----------------
@@ -183,7 +253,7 @@ def download_and_save_cover(book_id: int, cover_url: str, overwrite: bool = Fals
             f.write(resp.content)
         return out_path
     except Exception as e:
-        print(f"Cover download error for book {book_id}: {e}")
+        logger.warning("Cover download error for book %s: %s", book_id, e)
         return ""
 
 
@@ -216,7 +286,12 @@ def build_personal_growth_payload(data: dict) -> dict:
     return {"books": growth_books}
 
 
-def sync_personal_growth_json(data: dict, push_remote: bool = True):
+def sync_personal_growth_json(
+    data: dict,
+    push_remote: bool = True,
+    commit_msg: str = "sync: update personal_growth_books.json",
+    blocking: bool = False,
+) -> tuple[dict, tuple[bool, str] | None]:
     """Writes personal_growth_books.json and optionally pushes to GitHub."""
     payload = build_personal_growth_payload(data)
     os.makedirs(os.path.dirname(GROWTH_JSON_FILE), exist_ok=True)
@@ -229,14 +304,20 @@ def sync_personal_growth_json(data: dict, push_remote: bool = True):
             with open(base_growth, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
         except OSError as e:
-            print(f"Growth JSON mirror warning: {e}")
+            logger.warning("Growth JSON mirror warning: %s", e)
 
+    sync_result: tuple[bool, str] | None = None
     if push_remote:
-        push_json_to_github(
-            payload=payload,
-            file_path=GITHUB_BOOKS_SYNC_PATH,
-            commit_msg="sync: update personal_growth_books.json",
-        )
+        if blocking:
+            _, _, _, path = get_github_books_sync_config()
+            sync_result = push_json_to_github(
+                payload=payload,
+                file_path=path,
+                commit_msg=commit_msg,
+            )
+        else:
+            _schedule_github_push(payload=payload, commit_msg=commit_msg)
+    return payload, sync_result
 
 
 def build_growth_json_bytes(data: dict) -> io.BytesIO:
@@ -265,7 +346,7 @@ def mirror_to_base_dir_if_needed(data: dict):
             if bid and os.path.exists(src_cov):
                 shutil.copy2(src_cov, os.path.join(local_covers, f"{bid}.jpg"))
     except Exception as e:
-        print(f"Mirror sync warning: {e}")
+        logger.warning("Mirror sync warning: %s", e)
 
 
 def create_zip_backup_bytes(data: dict) -> io.BytesIO:
@@ -305,13 +386,18 @@ def load_db():
         return json.load(f)
 
 
-def save_db(data, create_backup: bool = True, push_remote: bool = True):
+def save_db(
+    data,
+    create_backup: bool = True,
+    push_remote: bool = True,
+    commit_msg: str = "sync: update personal_growth_books.json",
+):
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
     with open(DB_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
     mirror_to_base_dir_if_needed(data)
-    sync_personal_growth_json(data, push_remote=push_remote)
+    sync_personal_growth_json(data, push_remote=push_remote, commit_msg=commit_msg, blocking=False)
 
     if create_backup:
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -422,7 +508,7 @@ def search_book_candidates(query: str, max_results: int = 5) -> list[dict]:
                 "language": detected_lang,
             })
     except Exception as e:
-        print(f"Google Books search error: {e}")
+        logger.warning("Google Books search error: %s", e)
 
     try:
         r = requests.get(
@@ -456,7 +542,7 @@ def search_book_candidates(query: str, max_results: int = 5) -> list[dict]:
                 "language": detected_lang,
             })
     except Exception as e:
-        print(f"Open Library search error: {e}")
+        logger.warning("Open Library search error: %s", e)
 
     return candidates[:max_results]
 
@@ -487,7 +573,7 @@ def fetch_open_library_description(title: str, author: str = "") -> str:
             if isinstance(desc, str):
                 return desc.strip()
     except Exception as e:
-        print(f"Open Library description error: {e}")
+        logger.warning("Open Library description error: %s", e)
     return ""
 
 
@@ -852,7 +938,7 @@ def import_zip_backup_bytes(zip_bytes: bytes, default_status: str = "read") -> d
             existing_titles[key] = new_book
             imported_books += 1
 
-    save_db(db)
+    save_db(db, commit_msg="sync: import ZIP backup")
     return {
         "imported_books": imported_books,
         "matched_covers": matched_covers,
@@ -1167,7 +1253,7 @@ async def finalize_and_save_book(message_target, context: ContextTypes.DEFAULT_T
     db["books"].append(new_book)
     if cover_url:
         download_and_save_cover(new_id, cover_url)
-    save_db(db)
+    save_db(db, commit_msg=f"books: add #{new_id} ({status})")
     set_selected_book(context, new_id)
 
     if status == "reading":
@@ -1361,7 +1447,6 @@ def parse_excel_books(file_bytes: bytes, default_status: str = "read") -> list[d
 
     return parsed
 
-
 # ---------------- HANDLERS ----------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     saved_book_id = get_selected_book_id(context)
@@ -1403,16 +1488,44 @@ async def export_zip_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+async def sync_growth_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Force-pushes personal_growth_books.json to GitHub and reports exact status."""
+    target = update.message or update.callback_query.message
+    db = load_db()
+    payload, result = await asyncio.to_thread(
+        sync_personal_growth_json,
+        db,
+        True,
+        "sync: manual /sync_growth from Book Bot",
+        True,
+    )
+    ok, detail = result or (False, "Unknown sync status")
+    icon = "✅" if ok else "❌"
+    await target.reply_text(
+        f"{icon} **GitHub Books Sync:** `{detail}`\nBooks in payload: **{len(payload['books'])}**",
+        parse_mode="Markdown",
+    )
+
+
 async def export_growth_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target = update.message or update.callback_query.message
     db = load_db()
-    sync_personal_growth_json(db, push_remote=True)
+    payload, result = await asyncio.to_thread(
+        sync_personal_growth_json,
+        db,
+        True,
+        "sync: update personal_growth_books.json",
+        True,
+    )
+    ok, detail = result or (False, "Not pushed")
+    status_icon = "✅" if ok else "⚠️"
     growth_file = build_growth_json_bytes(db)
-    count = len(db.get("books", []))
+    count = len(payload.get("books", []))
     await target.reply_document(
         document=growth_file,
         caption=(
             f"🌱 Exported **`personal_growth_books.json`** ({count} books) for your Personal Growth website.\n"
+            f"{status_icon} GitHub sync: `{detail}`\n"
             f"Your full archive (`books_library.json` with quotes, pages, and notes) remains unchanged."
         ),
         parse_mode="Markdown",
@@ -1500,7 +1613,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     removed = notes.pop(idx)
                     remove_quote_photo_file(removed)
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: delete quote #{idx + 1} on #{bid}")
         if target:
             await query.message.reply_text("🗑 Quote deleted.")
             await send_book_quotes_list(query.message, target)
@@ -1643,7 +1756,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 })
                 new_idx = len(notes) - 1
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: save OCR quote on #{bid}")
         if target:
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{target['id']}:{new_idx}")],
@@ -1684,7 +1797,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 })
                 new_idx = len(notes) - 1
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: save OCR quote on #{bid}")
         if target:
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{target['id']}:{new_idx}")],
@@ -1715,7 +1828,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 b["cover_url"] = found_url
                 download_and_save_cover(bid, found_url, overwrite=True)
                 book = b
-        save_db(db)
+        save_db(db, push_remote=False)
         await msg.delete()
         await send_book_card(query.message, book)
 
@@ -1734,7 +1847,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "clear_all_execute":
         context.user_data.clear()
-        save_db({"books": []})
+        save_db({"books": []}, commit_msg="books: clear all shelves")
         await query.message.reply_text(
             "🧹 All shelves cleared. You can start adding books fresh!",
             reply_markup=main_menu_keyboard(),
@@ -1871,7 +1984,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if b["id"] == bid:
                 b["current_page"] = new_page
                 target = b
-        save_db(db)
+        save_db(db, push_remote=False)
         if target:
             await query.message.reply_text(
                 f"⏭ Bookmark jumped to **page {new_page}** for **{target['title']}**.",
@@ -1899,7 +2012,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for b in db["books"]:
             if b["id"] == bid:
                 b["last_recap"] = recap
-        save_db(db)
+        save_db(db, push_remote=False)
         await msg.edit_text(
             f"🧠 **{book['title']} — Recap (up to p. {book['current_page']}):**\n\n{recap}",
             reply_markup=book_detail_keyboard(book),
@@ -1918,7 +2031,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for b in db["books"]:
             if b["id"] == bid:
                 b["summary"] = summary
-        save_db(db)
+        save_db(db, push_remote=False)
         await msg.edit_text(
             f"📝 **{book['title']} — Summary:**\n\n{summary}",
             reply_markup=book_detail_keyboard(book),
@@ -1949,7 +2062,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if b["id"] == bid:
                 b["rating"] = rating
                 target = b
-        save_db(db)
+        save_db(db, push_remote=False)
         if target:
             await query.message.reply_text(
                 f"Saved **{'⭐' * rating}** for **{target['title']}**.",
@@ -1993,7 +2106,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if b["id"] == bid:
                 b["language"] = "fa" if b.get("language") == "en" else "en"
                 target = b
-        save_db(db)
+        save_db(db, push_remote=False)
         if target:
             await query.message.reply_text(
                 f"🌐 Language set to **{'Persian (فارسی)' if target['language'] == 'fa' else 'English'}** for **{target['title']}**.",
@@ -2085,7 +2198,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         b["title"], b["authors"], b.get("summary", ""), b.get("language", "en")
                     )
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: move #{bid} to {new_status}")
         if target:
             await query.message.reply_text(
                 f"✅ Moved **{target['title']}** to **{new_status.upper()}**.",
@@ -2110,7 +2223,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 os.remove(local_cover)
             except OSError:
                 pass
-        save_db(db)
+        save_db(db, commit_msg=f"books: delete #{bid}")
         await query.message.reply_text("🗑 Book removed.", reply_markup=main_menu_keyboard())
 
 
@@ -2192,7 +2305,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 })
                 new_idx = len(notes) - 1
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: add quote photo on #{bid}")
 
         if target:
             kb = InlineKeyboardMarkup([
@@ -2262,7 +2375,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             added_lines.append(f"• {meta['title']} — *{meta['authors']}*")
             next_id += 1
 
-        save_db(db)
+        save_db(db, commit_msg=f"books: import {len(added_lines)} from shelf photo")
         preview = "\n".join(added_lines[:25]) or "All detected books were already in your library."
         await msg.edit_text(
             f"✅ **Imported {len(added_lines)} books** to **{target_status.upper()}**:\n\n{preview}",
@@ -2287,7 +2400,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for b in db["books"]:
             if b["id"] == bid:
                 b["cover_url"] = f"covers/{bid}.jpg"
-        save_db(db)
+        save_db(db, push_remote=False)
         book = get_book_by_id(bid)
         await update.message.reply_text(
             f"🖼 Saved custom cover photo for **{book['title']}**.",
@@ -2329,7 +2442,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 })
                 new_idx = len(notes) - 1
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: save photo OCR quote on #{bid}")
 
         buttons = []
         if target:
@@ -2454,7 +2567,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if b["id"] == bid:
                 b["summary"] = text
                 target = b
-        save_db(db)
+        save_db(db, push_remote=False)
         if target:
             await update.message.reply_text(
                 f"📖 Saved your custom summary for **{target['title']}**.",
@@ -2478,7 +2591,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if b["id"] == bid:
                 b["current_page"] = page_num
                 target = b
-        save_db(db)
+        save_db(db, push_remote=False)
         if target:
             await update.message.reply_text(
                 f"🔖 Bookmark saved at **page {page_num}** for **{target['title']}**.",
@@ -2545,7 +2658,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             next_id += 1
             imported += 1
 
-        save_db(db)
+        save_db(db, commit_msg=f"books: bulk import {imported} ({target_status})")
         await msg.edit_text(
             f"✅ Imported **{imported}** new books into **{target_status.upper()}** (duplicates skipped automatically).",
             reply_markup=main_menu_keyboard(),
@@ -2582,7 +2695,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "saved_at": datetime.now().isoformat(timespec="seconds"),
                 })
                 target = b
-        save_db(db)
+        save_db(db, push_remote=False)
         if target:
             await update.message.reply_text(
                 f"📍 Saved checkpoint at **p. {cp_page}** (*{cp_label}*) for **{target['title']}**.",
@@ -2615,7 +2728,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 })
                 new_idx = len(notes) - 1
                 target = b
-        save_db(db)
+        save_db(db, commit_msg=f"books: add note on #{bid}")
         if target:
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("📖 View Full Quote", callback_data=f"read_quote:{target['id']}:{new_idx}")],
@@ -2648,7 +2761,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    print(f"Unhandled bot error: {context.error}")
+    logger.exception("Unhandled bot error: %s", context.error)
     if isinstance(context.user_data, dict):
         context.user_data.pop("awaiting", None)
     if isinstance(update, Update) and update.effective_message:
@@ -2758,7 +2871,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         next_id += 1
         imported += 1
 
-    save_db(db)
+    save_db(db, commit_msg=f"books: import {imported} from Excel")
     await msg.edit_text(
         f"✅ Imported **{imported}** books from Excel ({skipped} duplicates skipped), with covers saved to `covers/`.",
         reply_markup=main_menu_keyboard(),
@@ -2767,15 +2880,32 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    gh_tok, gh_repo, gh_branch, gh_path = get_github_books_sync_config()
+    logger.info(
+        "GitHub Books Sync config: repo=%r branch=%r path=%r token_set=%s",
+        gh_repo,
+        gh_branch,
+        gh_path,
+        bool(gh_tok),
+    )
+
     initial_db = load_db()
     sync_all_book_covers(initial_db.get("books", []))
-    save_db(initial_db, create_backup=False, push_remote=True)
+    _, init_res = sync_personal_growth_json(
+        initial_db,
+        push_remote=True,
+        commit_msg="sync: startup personal_growth_books.json",
+        blocking=True,
+    )
+    if init_res:
+        logger.info("Startup GitHub Books Sync: ok=%s detail=%s", init_res[0], init_res[1])
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("export", export_command))
     app.add_handler(CommandHandler("export_zip", export_zip_command))
     app.add_handler(CommandHandler("export_growth", export_growth_command))
+    app.add_handler(CommandHandler("sync_growth", sync_growth_command))
     app.add_handler(CommandHandler("room", room_command))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
@@ -2783,7 +2913,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(error_handler)
 
-    print("Book Bot is running...")
+    logger.info("Book Bot is running...")
     app.run_polling()
 
 
